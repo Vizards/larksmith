@@ -1,15 +1,11 @@
 import { createHmac, scryptSync, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import { Provider, errors } from 'oidc-provider';
 import { importJWK, jwtVerify } from 'jose';
 import { createOAuthAdapter, IDLE_SECONDS } from './oauth-state.ts';
 import { deriveKey, isStateFailure, STATE_RETRY_SECONDS } from './state.ts';
 
 const CLAUDE_CODE_CLIENT = 'https://claude.ai/oauth/claude-code-client-metadata';
-const TRUSTED_CLIENT_METADATA = new Set([
-  'https://chatgpt.com/oauth/client.json',
-  'https://chatgpt.com/oauth/codex/client.json',
-  CLAUDE_CODE_CLIENT,
-]);
 const SCOPES = 'lark:read lark:write';
 const DISCOVERY_PATHS = new Set(['/.well-known/oauth-authorization-server', '/.well-known/openid-configuration']);
 const REFRESH_RETRY_SECONDS = 60;
@@ -34,8 +30,18 @@ export function allowedRedirect(uri) {
   try {
     const url = new URL(uri);
     if (url.username || url.password || url.hash) return false;
-    if (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return true;
-    return url.origin === 'https://chatgpt.com' && url.pathname === '/connector_platform_oauth_redirect';
+    if (url.protocol === 'https:') return true;
+    return url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  } catch { return false; }
+}
+
+// The provider's fetch dispatcher enforces the resolved public address at connect time.
+function allowedClientMetadataUrl(clientId) {
+  try {
+    const url = new URL(clientId);
+    const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+    return url.protocol === 'https:' && !url.username && !url.password && !url.hash &&
+      hostname.includes('.') && !hostname.endsWith('.localhost') && !hostname.endsWith('.local') && !isIP(hostname);
   } catch { return false; }
 }
 
@@ -52,6 +58,12 @@ export function makeOAuth({ issuer, master, jwks, ownerHash, state, ownerId = pr
   const failedRefreshes = new Map<string, { until: number; body: { error: string; error_description: string } }>();
   const provider = new Provider(issuer, {
     adapter: Adapter, jwks,
+    // oidc-provider normally installs an SSRF-protected dispatcher, but its
+    // fallback is permissive. Fail closed if the dispatcher cannot be created.
+    fetch: (input, init) => {
+      if (!init || !('dispatcher' in init) || !init.dispatcher) throw new Error('OAuth fetch protection unavailable');
+      return globalThis.fetch(input, init);
+    },
     clients: [],
     clientDefaults: { grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none', id_token_signed_response_alg: 'ES256' },
     responseTypes: ['code'],
@@ -79,7 +91,7 @@ export function makeOAuth({ issuer, master, jwks, ownerHash, state, ownerId = pr
       revocation: { enabled: true },
       clientIdMetadataDocument: {
         enabled: true, ack: 'draft-02',
-        allowFetch: (_ctx, clientId) => TRUSTED_CLIENT_METADATA.has(clientId),
+        allowFetch: (_ctx, clientId) => allowedClientMetadataUrl(clientId),
         allowClient: (_ctx, client) => Boolean(client.redirectUris?.length && client.redirectUris.every(allowedRedirect)),
       },
       resourceIndicators: {
@@ -95,15 +107,14 @@ export function makeOAuth({ issuer, master, jwks, ownerHash, state, ownerId = pr
     extraClientMetadata: {
       properties: ['application_type'],
       validator: (_ctx, key, value, metadata) => {
-        if (key === 'application_type' && metadata.client_id === CLAUDE_CODE_CLIENT) {
-          // The official Claude CIMD omits application_type. Normalize only
-          // this known native client before oidc-provider validates metadata,
-          // so its RFC 8252 loopback port can vary without changing host/path.
-          if (!metadata.redirect_uris?.length || !metadata.redirect_uris.every(uri => allowedRedirect(uri) && new URL(uri).protocol === 'http:')) throw new errors.InvalidClientMetadata('Claude Code requires loopback redirects');
+        if (key === 'application_type' && metadata.client_id === CLAUDE_CODE_CLIENT &&
+            metadata.redirect_uris?.length && metadata.redirect_uris.every(uri => allowedRedirect(uri) && new URL(uri).protocol === 'http:')) {
+          // Claude's published metadata omits application_type for loopback
+          // redirects; normalize it so RFC 8252 permits an ephemeral port.
           metadata.application_type = 'native';
         }
         // DCR's separate validRegistration check rejects external metadata
-        // and private-client auth; CIMD remains restricted by the allowlist.
+        // and private-client auth; CIMD fetches use the protected dispatcher.
       },
     },
     renderError: (ctx, _out, error) => {
@@ -197,15 +208,17 @@ export function makeOAuth({ issuer, master, jwks, ownerHash, state, ownerId = pr
   async function handleInteraction(req, res) {
     const details = await provider.interactionDetails(req, res);
     const action = `/interaction/${encodeURIComponent(details.uid)}`;
-    const client = await provider.Client.find(String(details.params.client_id));
-    const label = client?.clientName || String(details.params.client_id);
-    const returnOrigin = new URL(String(details.params.redirect_uri)).origin;
+    const clientId = String(details.params.client_id);
+    const redirectUri = String(details.params.redirect_uri);
+    const client = await provider.Client.find(clientId);
+    const label = client?.clientName || clientId;
+    const returnOrigin = new URL(redirectUri).origin;
     securityHeaders(res, returnOrigin);
     if (req.method === 'GET') {
       const prompt = details.prompt.name;
       const password = prompt === 'login' ? '<label>实例所有者密码<input name="password" type="password" autocomplete="current-password" required></label>' : '';
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.end(page(prompt === 'login' ? '登录 larksmith' : '授权 larksmith', `<p>客户端：${escape(label)}</p><p>此连接可以调用你已连接的飞书 user 账户。每次操作仍须明确选择账户。</p><p>请求权限：${escape(details.params.scope || SCOPES)}</p><form action="${action}" method="post"><input type="hidden" name="csrf" value="${csrf(details.uid)}">${password}<button name="decision" value="allow">${prompt === 'login' ? '登录并继续' : '允许连接'}</button><button name="decision" value="deny" formnovalidate>取消</button></form>`));
+      res.end(page(prompt === 'login' ? '登录 larksmith' : '授权 larksmith', `<p>客户端：${escape(label)}</p><p>客户端标识：<code>${escape(clientId)}</code></p><p>授权后返回：<code>${escape(redirectUri)}</code></p><p>此连接可以调用你已连接的飞书 user 账户。每次操作仍须明确选择账户。</p><p>请求权限：${escape(details.params.scope || SCOPES)}</p><form action="${action}" method="post"><input type="hidden" name="csrf" value="${csrf(details.uid)}">${password}<button name="decision" value="allow">${prompt === 'login' ? '登录并继续' : '允许连接'}</button><button name="decision" value="deny" formnovalidate>取消</button></form>`));
       return;
     }
     if (req.method !== 'POST') { res.writeHead(405).end(); return; }

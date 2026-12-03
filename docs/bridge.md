@@ -173,9 +173,12 @@ Base 记录读取在上游默认生成 NDJSON 文件；桥接通用调度显式�
 
 ## 客户端授权与维护
 
-ChatGPT、Codex 和 Claude Code 使用各自 OAuth 客户端元数据连接服务。Claude Code 的
-元数据地址为 `https://claude.ai/oauth/claude-code-client-metadata`，使用本机回环回调、
-PKCE 和所有者登录。各客户端独立保存自己的 OAuth 凭据。
+ChatGPT、Codex、Claude Code 和 Antigravity 可使用各自 OAuth 客户端元数据连接服务。
+客户端元数据无需预先加入名单，但必须使用 HTTPS 域名；连接时拒绝特殊用途和内网
+地址，且不跟随重定向。保护无法启用时停止抓取。动态注册和元数据客户端可登记
+HTTPS 回调，本机回环地址也可使用 HTTP；回调不允许用户信息或片段。授权请求
+仍需匹配该客户端登记的回调，并使用 PKCE 和所有者登录。授权页面显示客户端标识与
+回调地址，便于所有者核对；各客户端独立保存 OAuth 凭据。
 
 每日维护续期已配置账户并清理分片和回执，业务调用按需刷新。`lark_bridge_status`
 提供账户到期时间、最近维护结果及需要处理的提示。年度授权提醒和维护检查见
