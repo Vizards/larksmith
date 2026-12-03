@@ -10,26 +10,41 @@ import { allowedRedirect, makeOAuth, passwordHash, validRegistration } from '../
 import { StateDocument } from '../dist/src/state.js';
 import { MemoryBackend } from './support/memory-backend.mjs';
 
-test('registration rejects external callbacks and metadata fetch targets', () => {
+test('registration allows HTTPS and loopback callbacks but rejects unsafe targets and external metadata', () => {
   assert.ok(allowedRedirect('http://127.0.0.1:1455/auth/callback'));
+  assert.ok(allowedRedirect('http://localhost:1455/callback'));
   assert.ok(allowedRedirect('https://chatgpt.com/connector_platform_oauth_redirect'));
-  assert.equal(allowedRedirect('https://chatgpt.com.evil.example/connector_platform_oauth_redirect'), false);
-  assert.equal(allowedRedirect('http://192.168.1.1/callback'), false);
+  assert.ok(allowedRedirect('https://antigravity.google/oauth-callback'));
+  assert.ok(allowedRedirect('https://another-client.example/callback'));
+  for (const uri of ['http://192.168.1.1/callback', 'http://client.example/callback',
+    'https://user:password@client.example/callback', 'https://client.example/callback#fragment', 'custom://callback']) {
+    assert.equal(allowedRedirect(uri), false, uri);
+  }
   assert.equal(validRegistration({ redirect_uris: ['http://localhost:1455/callback'], jwks_uri: 'http://169.254.169.254/' }), false);
-  assert.equal(validRegistration({ redirect_uris: ['https://evil.example/callback'] }), false);
+  assert.ok(validRegistration({ redirect_uris: ['https://another-client.example/callback'] }));
+  assert.equal(validRegistration({ redirect_uris: ['http://192.168.1.1/callback'] }), false);
 });
 
 for (const [clientId, extra] of [
   ['https://chatgpt.com/oauth/codex/client.json', { application_type: 'native' }],
   // Claude's actual published metadata omits application_type.
   ['https://claude.ai/oauth/claude-code-client-metadata', {}],
-]) test(`${clientId}: loopback ports work and unlisted metadata/callbacks fail`, async t => {
+]) test(`${clientId}: loopback ports and public metadata work with registered callbacks`, async t => {
+  const antigravityId = 'https://antigravity.google/oauth/client-metadata.json';
+  const otherId = 'https://another-client.example/metadata.json?version=1';
+  const metadata = new Map([
+    [clientId, { ...extra, redirect_uris: ['http://127.0.0.1/callback', 'http://localhost/callback'] }],
+    [antigravityId, { redirect_uris: ['https://antigravity.google/oauth-callback'] }],
+    [otherId, { redirect_uris: ['https://another-client.example/callback'] }],
+  ]);
   const requested = [];
-  t.mock.method(globalThis, 'fetch', async url => {
-    requested.push(String(url));
-    assert.equal(url, clientId);
-    return Response.json({ client_id: clientId, client_name: 'Native test client', ...extra,
-      redirect_uris: ['http://127.0.0.1/callback', 'http://localhost/callback'],
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const id = String(url);
+    requested.push(id);
+    assert.ok(options.dispatcher, 'metadata fetch must use the protected dispatcher');
+    assert.equal(options.redirect, 'manual', 'metadata fetch must not follow redirects');
+    assert.ok(metadata.has(id), `unexpected metadata fetch: ${id}`);
+    return Response.json({ client_id: id, client_name: 'Synthetic test client', ...metadata.get(id),
       token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] });
   });
   const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
@@ -43,10 +58,21 @@ for (const [clientId, extra] of [
   assert.ok(client.redirectUriAllowed('http://127.0.0.1:63123/callback'));
   assert.equal(client.redirectUriAllowed('http://127.0.0.1:63123/another-path'), false);
   assert.equal(client.redirectUriAllowed('https://evil.example/callback'), false);
-  for (const url of ['https://chatgpt.com.evil.example/oauth/codex/client.json', 'https://claude.ai.evil.example/oauth/claude-code-client-metadata', `${clientId}?extra=1`, 'https://169.254.169.254/client.json']) {
+  const antigravity = await provider.Client.find(antigravityId);
+  assert.ok(antigravity.redirectUriAllowed('https://antigravity.google/oauth-callback'));
+  assert.equal(antigravity.redirectUriAllowed('https://antigravity.google/other'), false);
+  const other = await provider.Client.find(otherId);
+  assert.ok(other.redirectUriAllowed('https://another-client.example/callback'));
+  assert.equal(other.redirectUriAllowed('https://another-client.example/other'), false);
+  for (const url of ['https://169.254.169.254/client.json', 'https://127.0.0.1/client.json',
+    'https://localhost/client.json', 'https://service.local/client.json']) {
     await assert.rejects(provider.Client.find(url), error => error.error === 'invalid_client');
   }
-  assert.deepEqual(requested, [clientId]);
+  for (const url of ['http://client.example/metadata.json', 'https://user:password@client.example/metadata.json',
+    'https://client.example/metadata.json#fragment']) {
+    assert.equal(await provider.Client.find(url), undefined);
+  }
+  assert.deepEqual(requested, [clientId, antigravityId, otherId]);
 });
 
 test('full OAuth PKCE flow, authenticated MCP, refresh rotation and revocation', async t => {
