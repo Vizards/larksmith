@@ -10,6 +10,8 @@ export interface FileArgument { flag: string; fileRef: string; multipart: boolea
 
 // Only direct byte carriers. Never rewrite arbitrary JSON, XML, HTML, @file or
 // clipboard inputs: those can make the CLI resolve additional paths itself.
+const messageCommands = ['im/+messages-send', 'im/+messages-reply'];
+const messageImageBytes = 5 * 1024 * 1024;
 const message: Inputs = { file: 'single', image: 'single', audio: 'single', video: 'single', 'video-cover': 'single' };
 const inputs = new Map<string, Inputs>([
   ...['docs/+resource-update', 'drive/+import', 'drive/+upload', 'markdown/+create', 'markdown/+diff',
@@ -17,7 +19,7 @@ const inputs = new Map<string, Inputs>([
     'task/+upload-attachment'].map(id => [id, { file: 'single' }] as const),
   ['base/+record-upload-attachment', { file: 'repeat' }],
   ['im/files/create', { file: 'multipart' }],
-  ['im/+messages-send', message], ['im/+messages-reply', message],
+  ...messageCommands.map(id => [id, message] as const),
   ['sheets/+cells-set-image', { image: 'single' }], ['sheets/+float-image-create', { image: 'single' }],
   ...['draft-create', 'forward', 'reply', 'reply-all', 'send', 'template-create', 'template-update']
     .map(name => ['mail/+' + name, { attach: 'repeat' }] as const),
@@ -46,10 +48,16 @@ export function downloadsByDefault(id: string, flags: Record<string, unknown>) {
   return automatic.has(id) && !flags['dry-run'] && !flags['url-only'];
 }
 
-export function checkFileInput(binding: FileArgument, name: string, bytes: number) {
+export function checkFileInput(id: string, binding: FileArgument, name: string, bytes: number) {
   // Only mail uses --attach; its parser splits on commas and trims the path.
   if (binding.flag === 'attach' && /,|\s$/u.test(name)) throw failure('mail_attachment_rename_without_comma_or_trailing_space');
-  if (binding.flag === 'video-cover' && bytes > 5 * 1024 * 1024) throw failure('video_cover_exceeds_5_mib_limit');
+  // The IM shortcuts have a stricter cap than the dedicated image upload.
+  if (messageCommands.includes(id) && bytes > messageImageBytes) {
+    if (binding.flag === 'video-cover') throw failure('video_cover_exceeds_5_mib_limit');
+    if (binding.flag === 'image') throw Object.assign(failure('message_image_exceeds_5_mib_limit'), {
+      instruction: 'Compress the image to 5 MiB or less, stage the smaller file and use its fileRef with a new requestId.',
+    });
+  }
 }
 
 export function fileTransport(id: string) {
@@ -61,6 +69,7 @@ export function fileTransport(id: string) {
     : 'Reuse the reference as input where supported.';
   return { fileTransport: {
     ...(flags ? { inputs: flags, usage: 'Use lark_files_upload(destination=staged) first. Pass {fileRef} as the flag value, or an array of these objects for repeat flags. Multipart fields are added by the bridge. No paths.' } : {}),
+    ...(messageCommands.includes(id) ? { maxBytesByFlag: { image: messageImageBytes, 'video-cover': messageImageBytes } } : {}),
     ...(capture ? { captureOutput: 'Set captureOutput=true on lark_cli_read outside parameters. Read files[].fileRef via lark_files_read(source=staged). Omit output paths and names. ' + reuse } : {}),
     ...(automatic.has(id) ? { downloadsByDefault: 'CLI downloads even without capture. Omit captureOutput to discard files after validation.' } : {}),
     maxFiles: MAX_FILES, maxTotalBytes: MAX_UPLOAD_BYTES, ttlHours: 24,

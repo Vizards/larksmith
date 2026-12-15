@@ -177,7 +177,9 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
   `lark_files_upload(action="cancel", uploadId=文件引用)`。只读客户端也可释放自己在该账号
   已完成的临时副本。释放不撤销飞书操作。`cleanupPending=true` 表示引用已作废，每日任务将重试清理。
 - 邮件附件名不能包含英文逗号或以空白结尾。邮件正文不能引用本地图片路径。
-  发送或回复 IM 视频时，封面最大 5 MiB。上述条件在取回附件分片前检查。
+  `im +messages-send` 和 `im +messages-reply` 的图片与视频封面均限 5 MiB。
+  检查发生在读取附件分片之前。超限时请压缩并重新暂存，使用新的引用和请求编号。
+  该限制不适用于表格插图或 `destination=im_image` 专用上传。
 
 ### 在文档末尾添加附件或图片
 

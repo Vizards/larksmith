@@ -295,7 +295,7 @@ export function makeApp(config) {
             let files: FileBytes[] = [];
             const resolve = async () => {
               files = await uploads.resolve(auth.clientId, account, prepared.inputs.map(input => input.fileRef),
-                (name, bytes, index) => checkFileInput(prepared.inputs[index], name, bytes));
+                (name, bytes, index) => checkFileInput(prepared.id, prepared.inputs[index], name, bytes));
             };
             const token = await accounts.userToken(account);
             if (mode === 'read' && prepared.inputs.length) await resolve();
