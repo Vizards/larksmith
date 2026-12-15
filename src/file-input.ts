@@ -4,6 +4,7 @@ import { isIP } from 'node:net';
 import type { IncomingMessage } from 'node:http';
 import { failure } from './mutations.ts';
 
+export interface FileBytes { name: string; bytes: Buffer }
 export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
 export const CHUNK_BYTES = 256 * 1024;
 
