@@ -1,11 +1,11 @@
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { StateDocument, deriveKey, seal, unseal, type StorageBackend } from './state.ts';
 import type { Mutations } from './mutations.ts';
 import { invoke, imageMimeType } from './cli.ts';
 import { digest, failure } from './mutations.ts';
 import { CHUNK_BYTES, MAX_UPLOAD_BYTES, decodeChunk, downloadInput } from './file-input.ts';
-import { docxTarget, hasDocxFields, insertDocxMedia, validateDocxMedia, type DocxInput } from './docx-upload.ts';
+import { docxReceipt, docxTarget, docxUploadPlan, hasDocxFields, type DocxInput } from './docx-upload.ts';
 
 const tokenPattern = /^[A-Za-z0-9_-]{1,256}$/;
 export const MAX_IM_IMAGE_BYTES = 10_000_000;
@@ -35,10 +35,7 @@ export function uploadTarget(input: UploadTargetInput) {
 type UploadTarget = ReturnType<typeof uploadTarget>;
 
 function uploadPlan(target: UploadTarget, bytes: Buffer) {
-  if (target.destination === 'docx') {
-    validateDocxMedia(target, bytes);
-    return { operation: 'docx_media_insert' as const, docx: target };
-  }
+  if (target.destination === 'docx') return docxUploadPlan(target, bytes);
   if (target.destination === 'im_image') {
     if (bytes.length > MAX_IM_IMAGE_BYTES) throw failure('im_image_exceeds_10_mb_limit');
     const mime = imageMimeType(bytes);
@@ -151,20 +148,20 @@ export class Uploads {
   }
   async upload(clientId, account, requestId, target: UploadTarget, bytes: Buffer, getToken) {
     const sha256 = digest(bytes);
-    const plan = uploadPlan(target, bytes);
+    const { operation, filename, args } = uploadPlan(target, bytes);
     // Obtain/refresh credentials before reserving the irreversible write.
     const token = await getToken();
-    return this.mutations.run(clientId, account, requestId, { operation: plan.operation, target, bytes: bytes.length, sha256 }, async () => {
-      if (plan.docx) return { account, identity: 'user', bytes: bytes.length, sha256, ...plan.docx,
-        ...await insertDocxMedia(plan.docx, bytes, token, this.run) };
-      const result = await this.run(plan.args, token, { timeout: 120_000, prepare: async scratch => {
-        await writeFile(join(scratch, plan.filename), bytes, { mode: 0o600, flag: 'wx' });
+    return this.mutations.run(clientId, account, requestId, { operation, target, bytes: bytes.length, sha256 }, async () => {
+      const result = await this.run(args, token, { timeout: 120_000, prepare: async scratch => {
+        if (target.destination === 'docx') await mkdir(join(scratch, 'media'), { mode: 0o700 });
+        await writeFile(join(scratch, filename), bytes, { mode: 0o600, flag: 'wx' });
       } });
       const output = JSON.parse(result.output);
       const ok = result.ok && output.ok !== false;
       const receipt = { ok, account, identity: 'user', name: target.name, bytes: bytes.length, sha256, result: output,
         destination: target.destination || 'drive',
         ...(!ok ? { instruction: 'Do not assume the upload was rolled back. Inspect the destination before using a new requestId.' } : {}) };
+      if (target.destination === 'docx') return { ...receipt, ...target, ...(ok ? docxReceipt(target, output.data) : {}) };
       if (target.destination !== 'im_image') return receipt;
       const imageKey = ok ? output.data?.image_key : undefined;
       if (ok && (typeof imageKey !== 'string' || !tokenPattern.test(imageKey))) throw failure('image_upload_result_missing_key_reconcile_before_retry');

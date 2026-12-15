@@ -146,10 +146,9 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 - 成功时返回 `documentId`、`blockId` 和 `fileToken`。用 `lark_docs_read` 回读文档，
   附件用 `lark_files_read(source=media, fileToken=…)` 核对字节和 SHA-256，图片用
   `lark_docs_image(mediaToken=…)` 查看。
-- 桥接使用 CLI 分步在文末创建占位块、上传素材和按块 ID 绑定。上传或绑定失败时保留
-  占位块，避免协作者编辑后按旧位置删除正文。检查回执中的 `stage`、文档和已取得的
-  块 ID，再回读文档。文件外层的 `blockId` 和内部的 `mediaBlockId` 可能不同。
-  请求超时后也需确认是否已有附件或空块，不能直接换新 ID 重复追加或按旧位置删除。
+- 文档插入由官方 `docs +media-insert` 执行。上传或绑定失败时，CLI 可能按原位置删除占位块。
+  如果协作者在此期间增删了内容，回滚可能误删其他块。失败或超时后，先核对回执并回读文档，
+  必要时通过文档历史记录核对和恢复内容。确认插入结果前，避免换新请求 ID 重试。
 
 ### 文件传输和重试
 
@@ -194,7 +193,7 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 | 范围 | 处理方式与原因 |
 | --- | --- |
 | Auth、config、profile、update、doctor、whoami | 服务管理账号绑定、续期和固定 CLI 版本，统一完成运行环境配置。 |
-| 图片、Drive 文件、文档附件 | 文件工具传输实际字节。Drive、IM 图片和 Docx 共用上传入口。`docs +media-insert` 与 `docs +media-upload` 需要本地输入，均不直接派发。文档上传在隔离目录中按校验过的文件名写入，内部调用 CLI 的 `api` 和 `docs +media-upload`，调用后清理。只支持文末追加，不能向任意已有块绑定素材。 |
+| 图片、Drive 文件、文档附件 | 文件工具传输实际字节。Drive、IM 图片和 Docx 共用上传入口。`docs +media-insert` 与 `docs +media-upload` 需要本地输入，均不直接派发。文档上传在隔离目录中按校验过的文件名写入，调用 `docs +media-insert` 后清理。只支持文末追加，不能向任意已有块绑定素材。 |
 | `docs/+create`、`docs/+update` | 接收校验后的 DocxXML 子集，生成临时输入文件；支持已有 token 引用。 |
 | Slides XML、mail HTML、Base form JSON | 内联内容及已有 token 引用走通用调度；带本地附件的工作流在 CLI 环境执行。 |
 | file/path/output/upload/clipboard 参数 | 使用文件工具承接本地 I/O；混合 token/路径参数可通过支持 token 的原始 API 调用。 |
