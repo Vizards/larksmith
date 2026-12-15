@@ -62,6 +62,9 @@ App Secret 单独保存为 `FEISHU_<ALIAS>_APP_SECRET`，其中别名转为大�
 
 保留 `offline_access` 用于续期；按计划使用的文档、表格、消息等能力，开通相应
 应用权限并完成 user 同意。上面的示例提供文档只读权限。
+向文档追加附件和图片还需要 `docx:document:write_only`、`docs:document.media:upload`
+及目标文档编辑权限。回读素材需要 `docs:document.media:download`。使用知识库链接时
+还须能读取相应节点。参见[文档上传说明](bridge.md#在文档末尾添加附件或图片)。
 
 ## 3. 初始化实例凭据
 

@@ -175,11 +175,17 @@ export async function writeSheet(account, token, args) {
   return { ok: ok && result.ok !== false, account, identity: 'user', appId: token.appId, openId: token.openId, result };
 }
 
-export function docReadArgs({ url, scope = 'outline', detail = 'with-ids', startBlockId, endBlockId, keyword }: { url: string; scope?: string; detail?: string; startBlockId?: string; endBlockId?: string; keyword?: string }) {
-  const source = new URL(url);
+export function documentUrl(url: string) {
+  const source = URL.parse(url);
+  if (!source) throw cliError('invalid_document_url');
   if (source.protocol !== 'https:' || !(source.hostname === 'feishu.cn' || source.hostname.endsWith('.feishu.cn')) || source.port || source.username || source.password || !/^\/(?:wiki|docx)\/[A-Za-z0-9]+\/?$/.test(source.pathname)) throw cliError('invalid_document_url');
+  return source.origin + source.pathname;
+}
+
+export function docReadArgs({ url, scope = 'outline', detail = 'with-ids', startBlockId, endBlockId, keyword }: { url: string; scope?: string; detail?: string; startBlockId?: string; endBlockId?: string; keyword?: string }) {
+  const doc = documentUrl(url);
   if (!['outline', 'full', 'section', 'range', 'keyword'].includes(scope) || !['simple', 'with-ids', 'full'].includes(detail)) throw cliError('invalid_document_scope');
-  const args = ['docs', '+fetch', `--doc=${source.origin}${source.pathname}`, `--scope=${scope}`, `--detail=${detail}`, '--doc-format=xml', '--as=user'];
+  const args = ['docs', '+fetch', `--doc=${doc}`, `--scope=${scope}`, `--detail=${detail}`, '--doc-format=xml', '--as=user'];
   if (startBlockId) { if (!/^[A-Za-z0-9_-]{1,128}$/.test(startBlockId)) throw cliError('invalid_block_id'); args.push(`--start-block-id=${startBlockId}`); }
   if (endBlockId) { if (!/^[A-Za-z0-9_-]{1,128}$/.test(endBlockId)) throw cliError('invalid_block_id'); args.push(`--end-block-id=${endBlockId}`); }
   if (keyword) { if (keyword.length > 256 || /[\x00-\x1f]/.test(keyword)) throw cliError('invalid_keyword'); args.push(`--keyword=${keyword}`); }
