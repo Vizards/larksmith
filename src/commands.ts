@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { invoke } from './cli.ts';
-import { captureArguments, fileArguments, fileInput, fileOption, fileTransport, MAX_FILES, reservedOutputFlags, writeInputs, type FileArgument } from './cli-files.ts';
+import { captureArguments, downloadsByDefault, fileArguments, fileInput, fileOption, fileTransport, MAX_FILES, reservedOutputFlags, writeInputs, type FileArgument } from './cli-files.ts';
 import type { FileBytes } from './file-input.ts';
 import { failure } from './mutations.ts';
 import { validateDocumentXml } from './document-input.ts';
@@ -10,11 +10,17 @@ import type { CommandMetadata, Risk } from './cli-metadata.ts';
 
 interface Inventory { version: string; domains: { name: string; description: string }[]; entries: CommandMetadata[] }
 export type FlagValue = string | number | boolean | null | FlagValue[] | { [key: string]: FlagValue };
-export interface PreparedCommand { args: string[]; policy: string; parameters: Record<string, FlagValue>; content?: string; risk: Risk; id: string; inputs: FileArgument[]; captureOutput: boolean }
+export interface PreparedCommand { args: string[]; policy: string; parameters: Record<string, FlagValue>; content?: string; risk: Risk; id: string; inputs: FileArgument[]; captureOutput: boolean; guardOutput: boolean }
 const inventory: Inventory = JSON.parse(await readFile(new URL('../config/cli-catalog.json', import.meta.url), 'utf8'));
 const entries = new Map(inventory.entries.map(entry => [entry.id, entry]));
 const reserved = new Set(['as', 'profile', 'help', 'version', 'format', 'output', 'jq', 'yes', 'page-all', 'page-limit', 'page-delay']);
-const reservedFlags = (entry: CommandMetadata) => new Set([...reserved, ...reservedOutputFlags(entry.id).filter(flag => entry.flags[flag]), ...(entry.flags.json?.type === 'bool' ? ['json'] : [])]);
+function reservedFlags(entry: CommandMetadata) {
+  const flags = new Set(reserved);
+  if (entry.id === 'drive/+version-get') flags.delete('version');
+  if (entry.flags.json?.type === 'bool') flags.add('json');
+  for (const flag of reservedOutputFlags(entry.id)) if (entry.flags[flag]) flags.add(flag);
+  return flags;
+}
 
 // These are routing hints, not replacements for upstream schemas or business
 // implementations. Keep alternatives explicit: a similarly named command may
@@ -24,6 +30,7 @@ const docxMediaRoute = {
   alternatives: [{ tool: 'lark_files_upload', parameters: { destination: 'docx' }, scope: 'Append a new file attachment (default) or embedded image at the end of a Docx only' }],
 };
 const routes: Record<string, { instruction: string; alternatives?: unknown[] }> = {
+  'minutes/+detail': { instruction: 'Use metadata only. Transcript files use nested directories and cannot be captured. Omit transcript and output-dir.' },
   'docs/+media-insert': docxMediaRoute,
   'docs/+media-upload': docxMediaRoute,
   'im/chats/create': {
@@ -120,7 +127,11 @@ function checkInline(value: FlagValue, domain: string, depth = 0): void {
     if (trimmed.startsWith('@') || trimmed.trimEnd() === '-' || /\x00/.test(value)) throw failure('remote_cli_requires_inline_values_not_local_paths_or_stdin');
     // Upstream Slides recognizes @paths inside XML; mail also resolves bare
     // local img src paths. Catch these after JSON decoding, including arrays.
-    for (const match of value.matchAll(/<img\b[^>]*?\bsrc\s*=\s*["']([^"']*)["']/gis)) {
+    // Match mail's whitespace-delimited src (including the first attribute).
+    // A data-src or an empty attribute must not hide the actual local path.
+    const images = domain === 'mail' ? /<img[ \t\n\f\r](?:[^>]*?[ \t\n\f\r])?src[ \t\n\f\r]*=[ \t\n\f\r]*["']([^"']+)["']/gi
+      : /<img\b[^>]*?\bsrc\s*=\s*["']([^"']*)["']/gis;
+    for (const match of value.matchAll(images)) {
       const source = match[1].trim();
       if (source.startsWith('@') || (domain === 'mail' && source && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(source))) throw failure('inline_local_media_requires_explicit_file_transport');
     }
@@ -148,6 +159,8 @@ export function commandArguments(command: string[], flags: Record<string, FlagVa
   let content: string | undefined;
   const blocked = reservedFlags(entry);
   for (const [name, value] of Object.entries(flags)) {
+    if (entry.id === 'minutes/+detail' && name === 'transcript' && value !== false) throw failure('minutes_transcript_capture_unavailable');
+    if (entry.id === 'drive/+version-get' && name === 'version' && (typeof value !== 'string' || !value.trim())) throw failure('version_requires_string');
     if (name === 'download-resources' && value !== false) throw failure('message_resources_require_file_or_image_tool');
     if (!/^[a-z][a-z0-9-]*$/.test(name) || !entry.flags[name] || blocked.has(name)) throw Object.assign(failure('unknown_or_bridge_reserved_flag_use_catalog'), { writeDisposition: 'not_dispatched', ...routes[entry.id] });
     const kind = fileInput(entry.id, name);
@@ -181,7 +194,8 @@ export function commandArguments(command: string[], flags: Record<string, FlagVa
       args.push(`--${name}=${typeof item === 'object' ? JSON.stringify(item) : String(item)}`);
     }
   }
-  if (captureOutput) {
+  const guardOutput = captureOutput || downloadsByDefault(entry.id, flags);
+  if (guardOutput) {
     if (mode !== 'read') throw failure('file_capture_requires_read');
     args.push(...captureArguments(entry.id, flags));
   }
@@ -191,28 +205,51 @@ export function commandArguments(command: string[], flags: Record<string, FlagVa
   if (risk === 'high-risk-write') args.push('--yes');
   // Enforce the same risk inside the official CLI, independent of this catalog.
   const policy = `name: bridge-invocation\nallow:\n  - ${entry.id}\nmax_risk: ${risk}\nidentities:\n  - user\nallow_unannotated: false\n`;
-  return { args, policy, parameters: flags, content, risk, id: entry.id, inputs, captureOutput };
+  return { args, policy, parameters: flags, content, risk, id: entry.id, inputs, captureOutput, guardOutput };
 }
 
-export async function executeCommand(account, token, prepared: PreparedCommand, run = invoke, input: FileBytes[] = [], save?: (files: FileBytes[]) => Promise<unknown[]>) {
+export async function executeCommand(account, token, prepared: PreparedCommand, run = invoke, input: FileBytes[] = [], save?: (files: FileBytes[]) => Promise<{ fileRef: string }[]>) {
   const args = [...prepared.args];
-  const { ok, output, files } = await run(args, token, { timeout: 120_000, captureOutput: prepared.captureOutput, prepare: async scratch => {
+  const { ok, output, files } = await run(args, token, { timeout: 120_000, captureOutput: prepared.captureOutput, guardOutput: prepared.guardOutput, prepare: async scratch => {
     await writeFile(join(scratch, 'config/policy.yml'), prepared.policy, { mode: 0o600 });
     if (prepared.content !== undefined) await writeFile(join(scratch, 'content.xml'), prepared.content, { mode: 0o600 });
     args.push(...await writeInputs(scratch, prepared.inputs, input));
   } });
+  // Bind by exact normalized basename, never by the order of directory
+  // entries. Minutes returns request order, including errors and duplicates.
+  const byName = new Map(files?.map(file => [file.name, file]));
+  const ordered = new Set<FileBytes>();
+  const links: { parent: any; key: string; file: FileBytes }[] = [];
   let result;
   try {
-    const transport = prepared.captureOutput || prepared.inputs.length;
-    result = JSON.parse(output, transport ? (_key, value) => {
-      // Preserve ordinary data. Never present a private scratch path as a
-      // reusable file handle, even when upstream returns it in a dry run.
-      if (typeof value === 'string' && /^@?(?:\.\/)?(?:out|input-\d+)\//.test(value)) return '[temporary file]';
-      return value;
+    result = JSON.parse(output, prepared.guardOutput || prepared.inputs.length ? function (key, value) {
+      if (typeof value !== 'string') return value;
+      if (/^@?(?:\.\/)?input-\d+\//.test(value)) return '[temporary file]';
+      if (!prepared.guardOutput || !/^(?:\.\/)?out\//.test(value)) return value;
+      const file = byName.get(value.replace(/^(?:\.\/)?out\//, ''));
+      if (file && /^(saved_path|path|output|output_path|file_path)$/.test(key)) {
+        ordered.add(file);
+        links.push({ parent: this, key, file });
+      }
+      return '[temporary file]';
     } : undefined);
   } catch { throw failure('cli_output_not_json_use_specialized_transport'); }
   const receipt = { ok: ok && result.ok !== false, account, identity: 'user', result };
   if (!prepared.captureOutput || !receipt.ok) return receipt;
   if (!files?.length || !save) return { ...receipt, ok: false, error: 'cli_output_file_missing', files: [] };
-  return { ...receipt, files: await save(files) };
+  if (prepared.id === 'minutes/+download') {
+    const rows = result.data?.downloads ?? [result.data];
+    if (!Array.isArray(rows) || ordered.size !== files.length ||
+        rows.some(row => !row?.error && !links.some(link => link.parent === row && link.key === 'saved_path'))) {
+      return { ...receipt, ok: false, error: 'cli_output_file_mapping_incomplete', files: [] };
+    }
+  }
+  for (const file of files) ordered.add(file);
+  const batch = [...ordered];
+  const saved = await save(batch);
+  for (const { parent, key, file } of links) {
+    const reference = saved[batch.indexOf(file)];
+    parent[key] = { fileRef: reference.fileRef, name: file.name };
+  }
+  return { ...receipt, files: saved };
 }

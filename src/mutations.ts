@@ -69,13 +69,34 @@ export class Mutations {
     }
     throw new StateConflict('Write receipt is busy; retry the same request');
   }
-  // The transport validates public IDs with validateWriteRequest. Internal
-  // consumers may use an opaque ID, but only timed IDs are accepted over MCP.
-  async run(clientId: string, account: string, requestId: string, input: unknown, work: () => Promise<any>, beforeCreate?: () => Promise<void>): Promise<any> {
+  private identity(clientId: string, account: string, requestId: string, input: unknown) {
     const key = this.key(clientId, account, requestId);
     const path = `state/v2/mutations/${key}.json`;
     const expires = timedId.test(requestId) ? validateWriteRequest(requestId, this.now()) : this.now() + WRITE_WINDOW_MS;
-    const fingerprint = digest(JSON.stringify(canonical(input)));
+    return { path, expires, fingerprint: digest(JSON.stringify(canonical(input))) };
+  }
+  // Bind intent before staging. This uses the same atomic key as every write,
+  // so racing a direct upload cannot turn a staging-only ID into a remote write.
+  async reserve(clientId: string, account: string, requestId: string, input: unknown) {
+    const { path, expires, fingerprint } = this.identity(clientId, account, requestId, input);
+    return this.update(path, expires, prior => {
+      if (prior && prior.fingerprint !== fingerprint) throw failure('request_id_reused_with_different_input');
+      if (prior && prior.expires <= this.now()) throw failure('write_request_expired_or_future_reconcile_target');
+      if (prior) {
+        if (prior.phase !== 'done' && prior.phase !== 'reserved') throw this.pending(prior);
+        return { record: prior, unchanged: true, result: prior.result };
+      }
+      return { record: { fingerprint, expires, phase: 'reserved' }, result: undefined };
+    });
+  }
+  private pending(record) {
+    return failure(record.phase === 'running' && this.now() - record.started < FINISH_GRACE_MS
+      ? 'write_in_progress_check_before_retry' : 'write_outcome_unknown_reconcile_target');
+  }
+  // The transport validates public IDs with validateWriteRequest. Internal
+  // consumers may use an opaque ID, but only timed IDs are accepted over MCP.
+  async run(clientId: string, account: string, requestId: string, input: unknown, work: () => Promise<any>, beforeCreate?: () => Promise<void>): Promise<any> {
+    const { path, expires, fingerprint } = this.identity(clientId, account, requestId, input);
     const attempt = randomUUID();
     const cached = await this.update(path, expires, prior => {
       if (this.now() >= expires) throw Object.assign(failure('write_request_expired_or_future_reconcile_target'), { writeDisposition: 'not_dispatched' });
@@ -83,7 +104,7 @@ export class Mutations {
         if (prior.fingerprint !== fingerprint) throw failure('request_id_reused_with_different_input');
         if (this.now() >= prior.expires) throw failure('write_request_expired_or_future_reconcile_target');
         if (prior.phase === 'done') return { record: prior, result: { result: prior.result }, unchanged: true };
-        throw failure(prior.phase === 'running' && this.now() - prior.started < FINISH_GRACE_MS ? 'write_in_progress_check_before_retry' : 'write_outcome_unknown_reconcile_target');
+        if (prior.phase !== 'reserved' || beforeCreate) throw this.pending(prior);
       }
       return { record: { fingerprint, attempt, phase: 'running', started: this.now(), expires }, result: null };
     }, beforeCreate);

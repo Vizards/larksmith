@@ -10,7 +10,7 @@ import { MAX_FILES } from './cli-files.ts';
 import { MAX_UPLOAD_BYTES, type FileBytes } from './file-input.ts';
 
 export interface UserToken { appId: string; accessToken: string; openId?: string; [key: string]: unknown }
-export interface InvokeOptions { captureImage?: boolean; captureFile?: boolean; captureOutput?: boolean; prepare?: (scratch: string) => Promise<unknown>; timeout?: number }
+export interface InvokeOptions { captureImage?: boolean; captureFile?: boolean; captureOutput?: boolean; guardOutput?: boolean; prepare?: (scratch: string) => Promise<unknown>; timeout?: number }
 export interface CliResult { ok: boolean; output: string; image?: ImageContent; file?: Buffer; files?: FileBytes[] }
 
 const execute = promisify(execFile);
@@ -62,20 +62,21 @@ async function collectOutputs(dir: string, finished: boolean) {
   return files;
 }
 
-export async function invoke(args: string[], token?: UserToken, { captureImage = false, captureFile = false, captureOutput = false, prepare, timeout = 25000 }: InvokeOptions = {}): Promise<CliResult> {
+export async function invoke(args: string[], token?: UserToken, { captureImage = false, captureFile = false, captureOutput = false, guardOutput = false, prepare, timeout = 25000 }: InvokeOptions = {}): Promise<CliResult> {
   const scratch = await mkdtemp(join(tmpdir(), 'lark-bridge-call-'));
   const controller = new AbortController();
   let monitor;
   let tooLarge = false;
   const out = join(scratch, 'out');
+  const monitorOutput = captureOutput || guardOutput;
   let captureError;
   try {
     await mkdir(join(scratch, 'config'));
-    if (captureOutput) await mkdir(out, { mode: 0o700 });
+    if (monitorOutput) await mkdir(out, { mode: 0o700 });
     if (prepare) await prepare(scratch);
     const fileLimit = captureImage ? MAX_IMAGE_BYTES : 32 * 1024 * 1024;
     const outputName = name => captureImage ? /^media(?:\.[A-Za-z0-9]+)?$/.test(name) : name === 'attachment.bin';
-    if (captureOutput) monitor = setInterval(async () => {
+    if (monitorOutput) monitor = setInterval(async () => {
       try { await collectOutputs(out, false); } catch (error) {
         if (error.code !== 'ENOENT') { captureError = error; controller.abort(); }
       }
@@ -119,7 +120,8 @@ export async function invoke(args: string[], token?: UserToken, { captureImage =
       if (info.size > fileLimit) throw cliError('file_exceeds_32_mib_limit');
       file = await readFile(path);
     }
-    if (captureOutput || args.some(arg => arg.includes('=./input-'))) {
+    if (monitorOutput && !(ok && captureOutput)) await collectOutputs(out, false);
+    if (monitorOutput || args.some(arg => arg.includes('=./input-'))) {
       output = output.replaceAll((await realpath(scratch)) + '/', './').replaceAll(scratch + '/', './');
     }
     const files = ok && captureOutput ? await collectOutputs(out, true) : undefined;

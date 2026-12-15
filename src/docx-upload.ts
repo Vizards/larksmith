@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { documentUrl, imageMimeType } from './cli.ts';
 import { failure } from './mutations.ts';
 
-// Optional on the shared tool. Only upload/begin can select a target.
+// Optional on the shared tool. Only upload/begin/prepare can select a target.
 export const docxFields = z.object({
   doc: z.string().min(1).max(2048).describe('Docx ID or HTTPS Feishu /docx/ or /wiki/ URL resolving to Docx. Appends at the end, even for links with an anchor.'),
   mediaType: z.enum(['file', 'image']).describe('Docx attachment (file, default) or embedded image.'),
@@ -47,7 +47,7 @@ export function docxUploadPlan(target: DocxTarget, bytes: Buffer) {
     if (target.width) args.push(`--width=${target.width}`);
     if (target.height) args.push(`--height=${target.height}`);
   }
-  return { operation: 'docx_media_insert', filename, args: [...args, '--as=user', '--json'] };
+  return { filename, args: [...args, '--as=user', '--json'] };
 }
 
 export function docxReceipt(target: DocxTarget, data: Record<string, unknown> | undefined) {

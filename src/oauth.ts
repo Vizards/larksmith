@@ -196,12 +196,15 @@ export function makeOAuth({ issuer, master, jwks, ownerHash, state, ownerId = pr
   const publicJwk = { ...jwks.keys[0] };
   delete publicJwk.d;
   const verificationKey = importJWK(publicJwk, 'ES256');
+  async function hasGrant(grantId: string, clientId: string) {
+    const grant = await new Adapter('Grant').find(grantId);
+    return Boolean(grant && grant.clientId === clientId && grant.accountId === ownerId);
+  }
   async function verifyAccess(value) {
     const { payload } = await jwtVerify(value, await verificationKey, { issuer, audience: resource, algorithms: ['ES256'], typ: 'at+jwt' });
     if (payload.sub !== ownerId || !payload.grant_id || !payload.client_id) throw new Error('Invalid access token');
-    const grant = await new Adapter('Grant').find(payload.grant_id);
-    if (!grant || grant.clientId !== payload.client_id || grant.accountId !== ownerId) throw new Error('Grant revoked');
-    return { token: value, clientId: payload.client_id, scopes: String(payload.scope || '').split(' '), expiresAt: payload.exp };
+    if (typeof payload.grant_id !== 'string' || typeof payload.client_id !== 'string' || !await hasGrant(payload.grant_id, payload.client_id)) throw new Error('Grant revoked');
+    return { token: value, clientId: payload.client_id, grantId: payload.grant_id, scopes: String(payload.scope || '').split(' '), expiresAt: payload.exp };
   }
 
   const csrf = uid => createHmac('sha256', csrfKey).update(uid).digest('base64url');
@@ -247,7 +250,7 @@ export function makeOAuth({ issuer, master, jwks, ownerHash, state, ownerId = pr
     const grantId = await grant.save();
     await provider.interactionFinished(req, res, { consent: { grantId } }, { mergeWithLastSubmission: true });
   }
-  return { provider, verifyAccess, handleInteraction, resource, Adapter };
+  return { provider, verifyAccess, hasGrant, handleInteraction, resource, Adapter };
 }
 
 export function validRegistration(metadata) {

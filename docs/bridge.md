@@ -123,13 +123,20 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 引用有三种来源。
 
 1. 用 `lark_files_upload(destination="staged", …)` 暂存真实字节，支持原生文件、
-   小文件 base64 或 begin / chunk / commit。此时不会在飞书创建资源。
+   小文件 base64、临时 HTTP 上传或 begin / chunk / commit。此时不会在飞书创建资源。
 2. 对已有的 Drive 文件、文档附件或聊天文件使用 `lark_files_read(operation="stage", …)`。
    聊天文件仍须通过消息校验。可用 `name` 指定带扩展名的文件名。暂存保留读取时的
    快照，源文件后续变更或撤回不会同步删除副本。
 3. 对有 `fileTransport.captureOutput` 的命令，在 `lark_cli_read` 顶层传入
    `captureOutput=true`，从 `files[]` 取得引用。默认关闭，普通读取不额外暂存。
-   未生成文件时会报错。只需要导出任务信息或预演时，省略该开关。
+   启用捕获但未生成文件时会报错。批量下载妙记时，按每条成功记录的
+   `saved_path.fileRef` 取对应文件，保留失败项。无法确认对应关系时停止，不按序号匹配。
+   `minutes +detail` 仅支持普通详情查询，暂不支持转写文件。
+
+关闭捕获只表示不保留文件。`sheets +workbook-export` 此时只返回任务信息，
+`drive +export` 和 `drive +export-download` 仍会下载。目录用 `downloadsByDefault`
+标出这类命令。桥接监视临时目录中的数量和大小，结束后复核并清理。CLI 在内存里处理
+或写入磁盘前已经下载的流量无法撤回。只想预演时应选支持 `dry-run` 的命令。
 
 例如导出一份 PDF，取得 `files[0].fileRef` 后，按用户要求把它作为任务附件。
 
@@ -162,7 +169,10 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
   不可作为后续输入。多文件输出仅接受单层目录中的非空常规文件。
 - 同一客户端、同一账号下可以重复使用引用。单次最多 8 个文件、合计 32 MiB，
   还受各业务接口自身限制。引用自开始暂存起有效 24 小时。提前释放用
-  `lark_files_upload(action="cancel", uploadId=文件引用)`。释放不撤销已完成的飞书操作。
+  `lark_files_upload(action="cancel", uploadId=文件引用)`。只读客户端也可释放自己在该账号
+  已完成的临时副本。释放不撤销飞书操作。`cleanupPending=true` 表示引用已作废，每日任务将重试清理。
+- 邮件附件名不能包含英文逗号或以空白结尾。邮件正文不能引用本地图片路径。
+  发送或回复 IM 视频时，封面最大 5 MiB。上述条件在取回附件分片前检查。
 
 ### 在文档末尾添加附件或图片
 
@@ -201,12 +211,36 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
   `rollback=failed`、占位块的 `blockId` 和上游错误码 `code`。网络异常等没有错误码时可查看
   `type`。请用块编号核对文档，确认占位块是否仍然存在。
 
+### 客户端本地文件的可选 HTTP 上传
+
+仍只配置一个 MCP 地址。优先使用宿主的原生附件能力。对于能读取指定文件并发送
+HTTP 的客户端，可以让 MCP 签发临时上传凭证。无需安装飞书 CLI，也不要求具备 Shell。
+只提供本地路径无法传输文件。没有文件访问能力时，请用户通过支持附件的入口提供文件。
+
+1. 调用 `lark_files_upload`，传入 `action=prepare`、账号、明确的 `destination` 与目标参数、
+   文件名 `name`、总字节数 `bytes`、整份文件的小写十六进制 `sha256` 和新的 `requestId`。
+2. 将回包的 `headers` 仅用于同一服务的 `uploadUrl`。只发送原始字节，不加 multipart、
+   不转 base64、不跟随重定向。请求头中包含临时凭证，避免写入日志、聊天或命令历史。
+   上传头最长有效 10 分钟，受原 OAuth 令牌和请求窗口限制。撤销原授权后无法继续使用。
+3. 按返回模式处理，避免在不确定时重复写入。
+
+| 模式 | 传输与结果 |
+| --- | --- |
+| `direct` | 目标为 Drive、Docx 或 IM 且文件不超过 4 MiB。向返回的地址 POST 一次，校验后立即通过 CLI 写入飞书，跳过 Blob。检查 JSON 中的 `ok`，不能只看 HTTP 状态。IM 返回 `imageKey`，发送消息需另行授权。 |
+| `parts` | `staged` 或超过 4 MiB。按 `partBytes` 分组，每组 POST 一次，额外设置 `X-Upload-Index`，从 0 开始，只有末组可短。逐组确认 `accepted` 后，原 MCP 客户端用同账号和 `uploadId` 调用 `action=commit`。此时校验整份文件摘要，再生成 `fileRef` 或写入指定飞书目标。 |
+
+超时或凭证过期时，在原请求窗口内用原参数重新 `prepare`。若已完成则直接返回回执。
+尚未确认的分组只能重传相同字节，预留分片位置不能证明传输已完成。直传没有暂存清单，
+无法用 `cancel` 撤销。若出现写入结果未知的提示，先核对目标。需要先暂存、确认后再
+写入的工作流，可明确选择 `staged`，拿到引用后用新的请求编号执行后续动作。
+
 ### 文件传输和重试
 
 | 方式 | 用法 |
 | --- | --- |
 | 原生 `file`，`action=upload` | 传入客户端附件或生成文件，最大 32 MiB。 |
 | `data`，`action=upload` | 传入实际 base64 字节，编码前最大 256 KiB。 |
+| `prepare → HTTP POST` | 原始字节每次最多 4 MiB，`parts` 模式还需通过 MCP 提交。 |
 | `begin → chunk → commit` | 最大 32 MiB；每片 256 KiB，末片可更小；提供总大小和 SHA-256。 |
 | 读取 `info` / `text` / `chunk` | 下载最大 32 MiB；文本与二进制按显式字节窗口返回。 |
 | 读取 `resource` / 图片 | 返回最大 2 MiB 的原生 MCP 内容。 |
@@ -219,11 +253,11 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 原生附件、小型 base64 和分块上传共用校验和与回执流程。`inputRoute` 标识实际输入方式。
 
 分块上传绑定客户端、账号、requestId、文件名、目标、图片用途、大小和哈希。
-目标参数（含文档、媒体类型和展示选项）只在 `begin` 时指定，后续 chunk/commit/status/cancel 不再传入。
+目标参数（含文档、媒体类型和展示选项）只在 `begin` 或 `prepare` 时指定，后续 chunk/commit/status/cancel 不再传入。
 相同分片可重复提交；
 `status.stagedIndices` 包含已预留的位置，调用结果待确认时重新提交对应分片后再 commit。
 文件分片加密暂存于私有 Blob，24 小时后过期，上传完成即清理；每日任务继续清理过期数据。
-上传的 `begin` / `upload` 同样使用上述 60 分钟请求 ID；分块上传必须在这个窗口内
+上传的 `prepare` / `begin` / `upload` 同样使用上述 60 分钟请求 ID；分块上传必须在这个窗口内
 `commit`。暂存清单仍保留 24 小时，已完成上传可以通过清单回读结果；24 小时不延长
 首次提交的写入有效期。过期后先核对目标，再取消暂存并重新开始。
 

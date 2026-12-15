@@ -28,7 +28,7 @@ const inputs = new Map<string, Inputs>([
 const outputs = new Map<string, string>([
   ...['docs/+media-download', 'docs/+media-preview', 'docs/+resource-download', 'drive/+cover',
     'drive/+download', 'drive/+preview', 'drive/+version-get'].map(id => [id, 'output=result'] as const),
-  ...['drive/+export', 'drive/+export-download', 'minutes/+detail', 'minutes/+download',
+  ...['drive/+export', 'drive/+export-download', 'minutes/+download',
     'slides/+media-download', 'slides/+screenshot'].map(id => [id, 'output-dir='] as const),
   ['base/+record-download-attachment', 'output='],
   ['markdown/+fetch', 'output=result.md'], ['slides/+xml-get', 'output=result.xml'],
@@ -37,6 +37,21 @@ const outputs = new Map<string, string>([
   ...['cells-get', 'csv-get', 'table-get'].map(name => ['sheets/+' + name, 'output-path=result.json'] as const),
 ]);
 
+// The CLI downloads these even when no output flag is supplied. Other
+// commands require an explicit path or default to JSON/task metadata.
+const automatic = new Set(['drive/+download', 'drive/+export', 'drive/+export-download', 'drive/+version-get',
+  'minutes/+download', 'note/+transcript', 'slides/+media-download', 'slides/+screenshot']);
+
+export function downloadsByDefault(id: string, flags: Record<string, unknown>) {
+  return automatic.has(id) && !flags['dry-run'] && !flags['url-only'];
+}
+
+export function checkFileInput(binding: FileArgument, name: string, bytes: number) {
+  // Only mail uses --attach; its parser splits on commas and trims the path.
+  if (binding.flag === 'attach' && /,|\s$/u.test(name)) throw failure('mail_attachment_rename_without_comma_or_trailing_space');
+  if (binding.flag === 'video-cover' && bytes > 5 * 1024 * 1024) throw failure('video_cover_exceeds_5_mib_limit');
+}
+
 export function fileTransport(id: string) {
   const flags = inputs.get(id);
   const capture = outputs.has(id);
@@ -44,6 +59,7 @@ export function fileTransport(id: string) {
   return { fileTransport: {
     ...(flags ? { inputs: flags, usage: 'Use lark_files_upload(destination=staged) first. Pass {fileRef} as the flag value, or an array of these objects for repeat flags. Multipart fields are added by the bridge. No paths.' } : {}),
     ...(capture ? { captureOutput: 'Set captureOutput=true on lark_cli_read outside parameters. Read files[].fileRef via lark_files_read(source=staged) or reuse as input. Omit output paths and names.' } : {}),
+    ...(automatic.has(id) ? { downloadsByDefault: 'CLI downloads even without capture. Omit captureOutput to discard files after validation.' } : {}),
     maxFiles: MAX_FILES, maxTotalBytes: MAX_UPLOAD_BYTES, ttlHours: 24,
   } };
 }
@@ -74,24 +90,25 @@ export function fileOption(id: string, flag: string): string[] | undefined {
 }
 
 export function reservedOutputFlags(id: string) {
+  if (id === 'minutes/+detail') return ['output-dir'];
   if (!outputs.has(id)) return [];
   return ['output-dir', 'output-name', 'output-path', 'file-name'];
 }
 
 export function captureArguments(id: string, flags: Record<string, unknown>) {
   const output = outputs.get(id);
-  if (!output || flags['dry-run'] || flags['url-only']) throw failure('file_capture_unavailable_for_command_or_mode');
+  if (!output || flags['dry-run'] || flags['url-only'] || flags['list-only']) throw failure('file_capture_unavailable_for_command_or_mode');
   const [flag, base] = output.split('=');
   const args = ['--' + flag + '=./out/' + base];
   if (id === 'drive/+export') {
     const ext = flags['file-extension'];
     if (!ext) throw failure('file_extension_required');
+    // For export-download, leave the server filename and extension to the CLI.
     args.push('--file-name=export.' + (ext === 'markdown' ? 'md' : ext));
-  } else if (id === 'drive/+export-download') args.push('--file-name=export.bin');
-  else if (id === 'sheets/+workbook-export') args[0] += '.' + (flags['file-extension'] || 'xlsx');
+  } else if (id === 'sheets/+workbook-export') args[0] += '.' + (flags['file-extension'] || 'xlsx');
   else if (id === 'whiteboard/+export') {
     const format = flags['output-type'];
-    args[0] += format === 'preview' ? '.png' : format === 'svg' ? '.svg' : '.json';
+    args[0] += format === 'preview' ? '' : format === 'svg' ? '.svg' : '.json';
   }
   return args;
 }

@@ -38,8 +38,20 @@ export function uploadTarget(input: UploadTargetInput) {
   return { name, ...(folderToken ? { folderToken } : {}) };
 }
 
-type UploadTarget = ReturnType<typeof uploadTarget>;
+export type UploadTarget = ReturnType<typeof uploadTarget>;
 interface FileReceipt { fileRef: string; name: string; bytes: number; sha256: string; expiresAt: string; mimeType: string }
+
+function uploadIntent(target: UploadTarget, bytes: number, sha256: string) {
+  const operation = target.destination === 'staged' ? 'stage_file' : target.destination === 'docx' ? 'docx_media_insert'
+    : target.destination === 'im_image' ? 'im_image_upload' : 'drive_upload';
+  return { operation, target, bytes, sha256 };
+}
+
+function checkCapacity(records, count: number, bytes: number) {
+  const live = Object.values<any>(records).filter(entry => !entry.cancelled);
+  const used = live.reduce((sum, entry) => sum + (entry.result && entry.target.destination !== 'staged' ? 0 : entry.bytes), 0);
+  if (live.length + count > 32 || used + bytes > 96 * 1024 * 1024) throw failure('temporary_upload_capacity_reached_cancel_or_wait_for_cleanup');
+}
 
 function uploadPlan(target: UploadTarget, bytes: Buffer) {
   if (target.destination === 'staged') throw failure('staged_file_has_no_remote_target');
@@ -49,10 +61,10 @@ function uploadPlan(target: UploadTarget, bytes: Buffer) {
     const mime = imageMimeType(bytes);
     const extension = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' }[mime];
     const filename = `input.${extension}`;
-    return { operation: 'im_image_upload', filename,
+    return { filename,
       args: ['im', 'images', 'create', `--data=${JSON.stringify({ image_type: target.imageType })}`, `--file=image=./${filename}`, '--as=user', '--json'] };
   }
-  return { operation: 'drive_upload', filename: 'input.bin',
+  return { filename: 'input.bin',
     args: ['drive', '+upload', '--file=./input.bin', `--name=${target.name}`, ...(target.folderToken ? [`--folder-token=${target.folderToken}`] : []), '--as=user', '--json'] };
 }
 
@@ -94,13 +106,19 @@ export class Uploads {
       expiresAt: new Date(record.expires).toISOString(), phase: record.result ? 'done' : record.committingUntil > this.now() ? 'committing' : 'staging',
       ...(record.result ? { result: record.result } : {}) };
   }
-  async begin(clientId, account, input) {
+  async reserve(clientId, account, input) {
     const { requestId, bytes, sha256 } = input;
     const target = uploadTarget(input);
     this.mutations.key(clientId, account, requestId);
     if (!Number.isInteger(bytes) || bytes < 1 || bytes > MAX_UPLOAD_BYTES) throw failure('upload_size_must_be_1_byte_to_32_mib');
     if (target.destination === 'im_image' && bytes > MAX_IM_IMAGE_BYTES) throw failure('im_image_exceeds_10_mb_limit');
     if (!/^[a-f0-9]{64}$/.test(sha256 || '')) throw failure('upload_sha256_required');
+    const receipt = await this.mutations.reserve(clientId, account, requestId, uploadIntent(target, bytes, sha256));
+    return { target, receipt };
+  }
+  async begin(clientId, account, input) {
+    const { requestId, bytes, sha256 } = input;
+    const { target } = await this.reserve(clientId, account, input);
     const id = this.id(clientId, account, requestId);
     const fingerprint = digest(JSON.stringify({ target, bytes, sha256 }));
     const record = await this.state.update(doc => {
@@ -109,8 +127,7 @@ export class Uploads {
         if (prior.fingerprint !== fingerprint) throw failure('request_id_reused_with_different_input');
         return prior;
       }
-      const entries = Object.values(doc.records).filter(entry => !entry.cancelled);
-      if (entries.length >= 32 || entries.filter(v => !v.result || v.target.destination === 'staged').reduce((sum, v) => sum + v.bytes, 0) + bytes > 96 * 1024 * 1024) throw failure('temporary_upload_capacity_reached_cancel_or_wait_for_cleanup');
+      checkCapacity(doc.records, 1, bytes);
       const value = { owner: this.owner(clientId, account), account, requestId, target, bytes, sha256, fingerprint, parts: {}, expires: this.now() + 86400_000 };
       doc.records[id] = value;
       return value;
@@ -187,24 +204,46 @@ export class Uploads {
   private async stage(clientId, account, requestId, { name, bytes }: FileBytes) {
     const { uploadId, result } = await this.begin(clientId, account, { requestId, destination: 'staged', name, bytes: bytes.length, sha256: digest(bytes) });
     if (result) return { ...result, replayed: true };
+    return this.stageBytes(clientId, account, uploadId, bytes);
+  }
+  // A raw HTTP part can batch several consecutive encrypted storage chunks.
+  async putBytes(clientId, account, uploadId, first: number, bytes: Buffer) {
     const chunks = Array.from({ length: Math.ceil(bytes.length / CHUNK_BYTES) }, (_, index) =>
-      ({ index, bytes: bytes.subarray(index * CHUNK_BYTES, (index + 1) * CHUNK_BYTES) }));
+      ({ index: first + index, bytes: bytes.subarray(index * CHUNK_BYTES, (index + 1) * CHUNK_BYTES) }));
     await this.persist(clientId, account, uploadId, chunks);
+  }
+  private async stageBytes(clientId, account, uploadId, bytes: Buffer) {
+    await this.putBytes(clientId, account, uploadId, 0, bytes);
     return this.ready(clientId, account, uploadId, bytes);
   }
   async stageOutputs(clientId, account, files: FileBytes[]) {
     const results: FileReceipt[] = [];
-    const ids: string[] = [];
+    if (!files.length) return results;
+    const owner = this.owner(clientId, account);
+    const batch = files.map(file => {
+      const requestId = randomUUID();
+      const target = uploadTarget({ name: file.name, destination: 'staged' });
+      const bytes = file.bytes.length;
+      if (!bytes || bytes > MAX_UPLOAD_BYTES) throw failure('upload_size_must_be_1_byte_to_32_mib');
+      return { id: this.id(clientId, account, requestId), requestId, target, bytes, sha256: digest(file.bytes) };
+    });
+    const size = batch.reduce((sum, file) => sum + file.bytes, 0);
+    // Internal output IDs are never public write IDs. Reserve the entire batch
+    // atomically before the first Blob write, including on CAS retries.
+    await this.state.update(doc => {
+      checkCapacity(doc.records, batch.length, size);
+      for (const { id, ...file } of batch) {
+        doc.records[id] = { ...file, owner, account, parts: {}, expires: this.now() + 86400_000 };
+      }
+    });
     try {
-      for (const file of files) {
-        const requestId = randomUUID();
-        ids.push(this.id(clientId, account, requestId));
-        results.push(await this.stage(clientId, account, requestId, file));
+      for (const [i, { id }] of batch.entries()) {
+        results.push(await this.stageBytes(clientId, account, id, files[i].bytes));
       }
       return results;
     } catch (error) {
       // No client has these references. Release their reservations now.
-      for (const id of ids) await this.cancel(clientId, account, id).catch(() => {});
+      for (const { id } of batch) await this.cancel(clientId, account, id).catch(() => {});
       throw error;
     }
   }
@@ -214,17 +253,19 @@ export class Uploads {
     if (entry.target.destination !== 'staged' || !entry.result) throw failure('file_reference_not_ready');
     return entry;
   }
-  async resolve(clientId, account, refs: string[]): Promise<FileBytes[]> {
+  async resolve(clientId, account, refs: string[], check?: (name: string, bytes: number, index: number) => void): Promise<FileBytes[]> {
     if (!refs.length) return [];
     const doc = await this.state.read();
     const entries = refs.map(id => this.reference(doc, clientId, account, id));
     if (entries.reduce((n, e) => n + e.bytes, 0) > MAX_UPLOAD_BYTES) throw failure('combined_inputs_exceed_32_mib_limit');
+    if (check) entries.forEach((entry, index) => check(entry.target.name, entry.bytes, index));
     const files: FileBytes[] = [];
     for (const [index, entry] of entries.entries()) files.push({ name: entry.target.name, bytes: await this.assemble(refs[index], entry) });
     return files;
   }
   async readStaged(clientId, account, { fileRef, operation, offset, limit }) {
     const entry = this.reference(await this.state.read(), clientId, account, fileRef);
+    if (operation === 'text' && entry.utf8 === false) throw failure('file_is_not_utf8_text');
     if (offset > entry.bytes) throw failure('offset_past_end');
     if (operation === 'resource' && entry.bytes > 2 * 1024 * 1024) throw failure('resource_exceeds_2_mib_use_chunks');
     const end = Math.min(entry.bytes, offset + limit + (operation === 'text' ? 1 : 0));
@@ -234,7 +275,7 @@ export class Uploads {
   }
   private async prepareUpload(account, target: UploadTarget, bytes: Buffer, getToken) {
     const sha256 = digest(bytes);
-    const { operation, filename, args } = uploadPlan(target, bytes);
+    const { filename, args } = uploadPlan(target, bytes);
     // Obtain/refresh credentials before reserving the irreversible write.
     const token = await getToken();
     const work = async () => {
@@ -253,7 +294,7 @@ export class Uploads {
       if (ok && (typeof imageKey !== 'string' || !tokenPattern.test(imageKey))) throw failure('image_upload_result_missing_key_reconcile_before_retry');
       return { ...receipt, imageType: target.imageType, ...(imageKey ? { imageKey, usage: target.imageType === 'avatar' ? 'Set im/chats/update data.avatar to this imageKey. Upload alone does not change a group.' : 'Use this imageKey in an explicitly authorized IM message. Upload alone does not send a message.' } : {}) };
     };
-    return { fingerprint: { operation, target, bytes: bytes.length, sha256 }, work };
+    return { fingerprint: uploadIntent(target, bytes.length, sha256), work };
   }
   async upload(clientId, account, requestId, target: UploadTarget, bytes: Buffer, getToken) {
     const { fingerprint, work } = await this.prepareUpload(account, target, bytes, getToken);
@@ -303,7 +344,9 @@ export class Uploads {
       const fingerprint = { operation: 'upload_staged', fileRef, target, name, sha256 };
       let work: () => Promise<unknown>;
       const result = await this.mutations.run(clientId, account, requestId, fingerprint, () => work(), async () => {
-        const [staged] = await this.resolve(clientId, account, [fileRef]);
+        const [staged] = await this.resolve(clientId, account, [fileRef], (_, bytes) => {
+          if (target.destination === 'im_image' && bytes > MAX_IM_IMAGE_BYTES) throw failure('im_image_exceeds_10_mb_limit');
+        });
         if (sha256 && digest(staged.bytes) !== sha256) throw failure('upload_sha256_mismatch');
         const resolved = uploadTarget({ ...input, name: name ?? staged.name });
         work = (await this.prepareUpload(account, resolved, staged.bytes, getToken)).work;
@@ -321,9 +364,10 @@ export class Uploads {
     const paths = Object.keys(entry.parts).map(index => this.path(id, index));
     if (paths.length) await this.remove(paths);
   }
-  async cancel(clientId, account, id) {
+  async cancel(clientId, account, id, readOnly = false) {
     const entry = await this.state.update(doc => {
       const current = this.record(doc, id, clientId, account);
+      if (readOnly && !(current.result && current.target.destination === 'staged')) throw failure('insufficient_scope');
       if (current.result && current.target.destination !== 'staged') throw failure('upload_already_committed_check_status');
       if (current.committingUntil > this.now()) throw failure('upload_commit_in_progress_check_status');
       // Release both limits immediately. Keep just the reserved indices for cron
@@ -334,7 +378,11 @@ export class Uploads {
       doc.records[id] = { owner: current.owner, cancelled: true, parts, expires: this.now() + ttl };
       return current;
     });
-    await this.removeParts(id, entry);
+    try { await this.removeParts(id, entry); }
+    catch {
+      return { uploadId: id, cancelled: true, cleanupPending: true,
+        instruction: 'Reference revoked. Daily maintenance will retry chunk cleanup. Do not retry cancellation. No Feishu resources were deleted.' };
+    }
     return { uploadId: id, cancelled: true, instruction: 'Staging cancelled. This does not undo a Drive upload, document insertion, IM image upload or group update.' };
   }
   async cleanup() {

@@ -7,7 +7,7 @@ Vercel Hobby、Upstash Redis Free 与 Blob 免费额度构成日常自托管方�
 
 - `/health`：服务版本、维护模式、存储类型和 namespace。
 - `lark_bridge_status`：各账号的授权状态、令牌到期时间、refreshCount、最近维护结果和提示。
-- `/mcp`、`/token`、维护请求日志：HTTP 状态、耗时及 `stateOps` 计数。
+- `/mcp`、`/file-transfer`、`/token`、维护请求日志：HTTP 状态、耗时及 `stateOps` 计数。
 - `daily_maintenance` 日志：每日续期和清理结果。
 
 连续 48 小时没有成功维护时，状态会显示 `daily_maintenance_overdue`。
@@ -31,6 +31,14 @@ Vercel Hobby、Upstash Redis Free 与 Blob 免费额度构成日常自托管方�
 查看暂存信息只读取清单，窗口读取仅下载涉及的分片。把引用作为 CLI 输入时需读取
 并校验整个文件。用完释放引用，定期确认过期分片已清理。
 
+临时上传复用现有函数和授权。小文件明确指定飞书目标时，申请凭证和 HTTP 直传
+共两次请求，无 Blob 操作。每次传输都核对授权，申请时在 Upstash 绑定写入用途，
+避免暂存重试变成远端上传。没有新增轮询或定时任务。
+
+大文件按 4 MiB 一组上传。以 24 MiB 为例，申请、6 次 POST 和提交共 8 次请求。
+底层仍有 96 个加密分片，完整提交还会回读它们。合并 HTTP 请求不会减少这些 Blob 写入。
+批量捕获先为整批预留容量，放不下时不会开始写 Blob。
+
 方案说明：[Vercel Hobby](https://vercel.com/docs/plans/hobby)、
 [Upstash Redis Free](https://upstash.com/pricing/redis)、
 [Vercel Blob](https://vercel.com/docs/vercel-blob/usage-and-pricing)。
@@ -45,7 +53,7 @@ MCP 使用 POST 的 JSON 响应；GET/HEAD 返回 405。OAuth discovery 和资�
 重复请求；成功刷新更新共享状态并轮换令牌。
 
 Blob 使用 identity 编码保持条件写入所需的 ETag。每次工具参数最多包含 10,000 个嵌套
-元素，HTTP 请求体最大 512 KiB；较大文件通过原生附件或分块工具传输。
+元素，`/mcp` 请求体最大 512 KiB。`/file-transfer` 仅接受临时授权的原始字节，每次最多 4 MiB。
 
 ## 授权续期
 

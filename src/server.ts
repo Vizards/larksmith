@@ -10,7 +10,9 @@ import { isStateFailure, STATE_RETRY_SECONDS, StateDocument, trackStateUsage } f
 import { makeOAuth, protectedResourceMetadata, securityHeaders } from './oauth.ts';
 import { FeishuAccounts } from './feishu.ts';
 import { Mutations, failure, validateWriteRequest, writeRequest, writeErrorDetails } from './mutations.ts';
-import { Uploads } from './uploads.ts';
+import { Uploads, uploadTarget } from './uploads.ts';
+import { checkFileInput } from './cli-files.ts';
+import { fileTransfer, PART_BYTES, TRANSFER_PATH, TICKET_SECONDS } from './file-transfer.ts';
 import type { FileBytes } from './file-input.ts';
 import { docxFields, hasDocxFields } from './docx-upload.ts';
 import { MessageLinks, MessageLinkError } from './message-links.ts';
@@ -29,6 +31,7 @@ export function makeApp(config) {
   const accountSchema = z.enum(accountNames);
   const mutations = config.mutations || new Mutations({ state: new StateDocument({ master: config.master, name: 'mutations', backend }) });
   const uploads = config.uploads || new Uploads({ master: config.master, mutations, backend });
+  const transfer = fileTransfer(config.issuer, config.master, uploads, oauth.hasGrant, account => accounts.userToken(account));
   const messageLinksEnabled = config.experimentalMessageLinks ?? process.env.BRIDGE_EXPERIMENTAL_MESSAGE_LINKS === '1';
   const webSessions = messageLinksEnabled ? config.webSessions ?? new WebSessions({ master: config.master, backend, accounts: accountNames }) : undefined;
   const messageLinks = config.messageLinks ?? new MessageLinks({
@@ -70,7 +73,7 @@ export function makeApp(config) {
     securityHeaders(res);
     try {
       const path = new URL(req.url, config.issuer).pathname;
-      if (['/mcp', '/token', '/internal/maintenance'].includes(path)) {
+      if (['/mcp', '/token', '/internal/maintenance', TRANSFER_PATH].includes(path)) {
         const started = Date.now();
         res.once('finish', () => console.log(JSON.stringify({ event: 'bridge_request', path,
           method: ['POST', 'GET', 'DELETE', 'OPTIONS', 'HEAD', 'PUT'].includes(req.method) ? req.method : 'OTHER',
@@ -86,6 +89,11 @@ export function makeApp(config) {
       if (maintenance) {
         res.setHeader('Retry-After', String(STATE_RETRY_SECONDS));
         return json(res, 503, { error: 'maintenance_in_progress' });
+      }
+      if (path === TRANSFER_PATH) {
+        res.setHeader('Cache-Control', 'no-store');
+        const { status, data } = await transfer.receive(req);
+        return json(res, status, data);
       }
       if (path === '/internal/maintenance') {
         const secret = config.cronSecret ?? process.env.CRON_SECRET;
@@ -109,6 +117,7 @@ export function makeApp(config) {
       }
       if (path.startsWith('/interaction/')) return await oauth.handleInteraction(req, res);
       if (path === '/mcp') {
+        res.setHeader('Cache-Control', 'no-store');
         if (req.headers.origin && ![config.issuer, 'https://chatgpt.com'].includes(req.headers.origin)) return json(res, 403, { error: 'invalid_origin' });
         if (req.method === 'OPTIONS') {
           res.writeHead(204, { 'Access-Control-Allow-Origin': req.headers.origin || config.issuer, 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Allow-Headers': 'Authorization, Content-Type, MCP-Protocol-Version, MCP-Session-Id' }).end();
@@ -139,7 +148,7 @@ export function makeApp(config) {
           description: 'Read bridge status and the available user-account connections. Does not connect or change an upstream account.',
           inputSchema: z.object({}),
           annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-        }, async () => ({ content: [{ type: 'text', text: JSON.stringify({ bridge: PRODUCT_NAME, identityMode: 'user-only', cliVersion: catalog().cliVersion, capabilities: { catalog: 'lark_cli_catalog', upload: { nativeFileInput: true, inlineBytes: 262144, stagedBytes: 33554432, stagingTtlHours: 24, destinations: ['drive', 'im_image', 'docx', 'staged'], fileRefs: true, captureOutput: true, imImageBytes: 10_000_000, imageTypes: ['avatar', 'message'], documentAttachmentInsertion: true, docxMediaTypes: ['file', 'image'], docxPosition: 'end' }, writeReceipts: { protocol: 'w2', windowMinutes: 60, storageTtlMinutes: 65, globalRecordLimit: null, requestSource: 'lark_cli_catalog.writeRequest' } }, accounts: await Promise.all(accountNames.map(async account => {
+        }, async () => ({ content: [{ type: 'text', text: JSON.stringify({ bridge: PRODUCT_NAME, identityMode: 'user-only', cliVersion: catalog().cliVersion, capabilities: { catalog: 'lark_cli_catalog', upload: { nativeFileInput: true, httpTransfer: { action: 'prepare', partBytes: PART_BYTES, maxTicketSeconds: TICKET_SECONDS }, inlineBytes: 262144, stagedBytes: 33554432, stagingTtlHours: 24, destinations: ['drive', 'im_image', 'docx', 'staged'], fileRefs: true, captureOutput: true, imImageBytes: 10_000_000, imageTypes: ['avatar', 'message'], documentAttachmentInsertion: true, docxMediaTypes: ['file', 'image'], docxPosition: 'end' }, writeReceipts: { protocol: 'w2', windowMinutes: 60, storageTtlMinutes: 65, globalRecordLimit: null, requestSource: 'lark_cli_catalog.writeRequest' } }, accounts: await Promise.all(accountNames.map(async account => {
           try { return { ...await accounts.status(account), ...(webSessions ? { webSession: await webSessions.status(account) } : {}) }; } catch (error) { return { account, connected: false, error: error.code || 'state_unavailable' }; }
         })) }) }] }));
         server.registerTool('lark_connect_account', {
@@ -256,6 +265,7 @@ export function makeApp(config) {
           try {
             const { source, fileToken, fileRef, operation, name, ...window } = input;
             if (name !== undefined && operation !== 'stage') throw failure('name_requires_stage_operation');
+            if (name !== undefined) uploadTarget({ name, destination: 'staged' });
             if (source === 'staged') {
               if (!fileRef || fileToken !== undefined || input.messageId !== undefined || operation === 'stage') throw failure('staged_read_requires_only_file_ref');
               return await uploads.readStaged(auth.clientId, account, input);
@@ -284,7 +294,8 @@ export function makeApp(config) {
             if (mode === 'write') { validateWriteRequest(requestId!); mutations.key(auth.clientId, account, requestId); }
             let files: FileBytes[] = [];
             const resolve = async () => {
-              files = await uploads.resolve(auth.clientId, account, prepared.inputs.map(input => input.fileRef));
+              files = await uploads.resolve(auth.clientId, account, prepared.inputs.map(input => input.fileRef),
+                (name, bytes, index) => checkFileInput(prepared.inputs[index], name, bytes));
             };
             const token = await accounts.userToken(account);
             if (mode === 'read' && prepared.inputs.length) await resolve();
@@ -307,10 +318,11 @@ export function makeApp(config) {
         }, runCommand('write'));
         server.registerTool('lark_files_upload', {
           title: 'Stage files for CLI commands or upload to Drive, Docx or IM',
-          description: 'destination=drive (default) creates a NEW Drive file. Drive, Docx and staging accept up to 32 MiB. destination=staged stores bytes for 24h and returns fileRef without creating a Feishu resource. Use {fileRef} for catalog fileTransport inputs, or pass fileRef instead of data to upload to Drive, Docx or IM. References are scoped to this client and account. Release with action=cancel, uploadId=fileRef. ' +
+          description: 'For local bytes without a native attachment, action=prepare with explicit destination, name, bytes, sha256 and requestId returns a short-lived HTTP POST ticket. Only use if the client can send binary HTTP; no CLI required. Keep headers private. Direct mode writes on POST; parts mode needs MCP commit. Otherwise use native file, data or chunk. ' +
+            'destination=drive (default) creates a NEW Drive file. Drive, Docx and staging accept up to 32 MiB. destination=staged stores bytes for 24h and returns fileRef without creating a Feishu resource. Use {fileRef} for catalog fileTransport inputs, or pass fileRef instead of data to upload to Drive, Docx or IM. References are scoped to this client and account. Release with action=cancel, uploadId=fileRef. Read-only clients can only release their own ready staged references. ' +
             'destination=docx modifies an existing document: supply doc and append one file attachment (mediaType=file, optional fileView) or embedded image (mediaType=image, PNG/JPEG/GIF/WebP, optional align/caption/width/height; WebP needs both dimensions or neither). Returns documentId, blockId and fileToken. Read before editing and verify with lark_docs_read. If insertion fails, check the document and version history before retrying. CLI rollback can affect concurrent edits. ' +
             'destination=im_image requires imageType=avatar or message, accepts PNG/JPEG/GIF/WebP up to 10,000,000 bytes, and returns imageKey (IM image_key), not a Drive token. Avatar images must fit 4096x4096; GIF also 2000x2000; other message images 12000x12000 (upstream validates dimensions). Upload alone does not set a group avatar or send a message. Set avatar with lark_cli_write im/chats/update data.avatar=imageKey under the same account. Prefer action=upload with native file; ChatGPT string adapters take the real client-local path and supply a signed file object. Never invent URLs. Small files can use actual base64 data up to 256 KiB; larger files use begin(name,bytes,sha256,requestId and target options), chunk in 256 KiB pieces, commit. Target/type are fixed at begin, not selected by commit. folderToken is Drive-only. Get a fresh catalog writeRequest per distinct upload and preserve it for retries within 60 minutes. Staging expires in 24h. For remote uploads only cancel while staging. If committing, check status for the receipt. Cancel cannot undo a write.',
-          inputSchema: z.object({ account: accountSchema, action: z.enum(['upload', 'begin', 'chunk', 'commit', 'status', 'cancel']).default('upload'),
+          inputSchema: z.object({ account: accountSchema, action: z.enum(['upload', 'prepare', 'begin', 'chunk', 'commit', 'status', 'cancel']).default('upload'),
             destination: z.enum(['drive', 'im_image', 'docx', 'staged']).optional(), fileRef: z.string().length(43).optional(), imageType: z.enum(['avatar', 'message']).optional(), ...docxFields.shape,
             requestId: z.string().min(8).max(128).optional(), name: z.string().max(240).optional(), folderToken: z.string().max(256).optional(),
             file: z.object({ download_url: z.string().max(16384), file_id: z.string().max(512), mime_type: z.string().max(256).optional(), file_name: z.string().max(240).optional() }).strict().optional(),
@@ -318,21 +330,23 @@ export function makeApp(config) {
           _meta: { 'openai/fileParams': ['file'] },
           annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
         }, async ({ account, action, ...input }) => {
-          if (!auth.scopes.includes('lark:write')) return { isError: true, content: [{ type: 'text', text: 'insufficient_scope' }] };
+          const readOnly = !auth.scopes.includes('lark:write');
+          if (readOnly && action !== 'cancel') return { isError: true, content: [{ type: 'text', text: 'insufficient_scope' }] };
           try {
             if (action !== 'upload' && input.fileRef !== undefined) throw failure('file_ref_requires_upload_action');
-            if (action !== 'upload' && action !== 'begin' && (input.destination !== undefined || input.imageType !== undefined || input.folderToken !== undefined || hasDocxFields(input))) throw Object.assign(new Error('upload_target_is_fixed_at_begin'), { code: 'upload_target_is_fixed_at_begin', writeDisposition: 'not_dispatched' });
+            if (action !== 'upload' && action !== 'begin' && action !== 'prepare' && (input.destination !== undefined || input.imageType !== undefined || input.folderToken !== undefined || hasDocxFields(input))) throw Object.assign(new Error('upload_target_is_fixed_at_begin'), { code: 'upload_target_is_fixed_at_begin', writeDisposition: 'not_dispatched' });
             if (action === 'upload' || action === 'begin') validateWriteRequest(input.requestId!);
             if (action === 'commit') {
               const staged = await uploads.status(auth.clientId, account, input.uploadId);
               if (!staged.result) validateWriteRequest(staged.requestId);
             }
             const getToken = () => accounts.userToken(account);
-            const result = action === 'begin' ? await uploads.begin(auth.clientId, account, input) :
+            const result = action === 'prepare' ? await transfer.prepare(auth, account, input) :
+              action === 'begin' ? await uploads.begin(auth.clientId, account, input) :
               action === 'chunk' ? await uploads.chunk(auth.clientId, account, input) :
               action === 'commit' ? await uploads.commit(auth.clientId, account, input.uploadId, getToken) :
               action === 'status' ? await uploads.status(auth.clientId, account, input.uploadId) :
-              action === 'cancel' ? await uploads.cancel(auth.clientId, account, input.uploadId) :
+              action === 'cancel' ? await uploads.cancel(auth.clientId, account, input.uploadId, readOnly) :
               await uploads.single(auth.clientId, account, input, getToken);
             return { isError: result.ok === false, content: [{ type: 'text', text: JSON.stringify(result) }] };
           } catch (error) { return { isError: true, content: [{ type: 'text', text: JSON.stringify({ account, error: error.code || 'file_upload_failed', ...writeErrorDetails(error) }) }] }; }
