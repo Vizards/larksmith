@@ -58,7 +58,7 @@ export async function invoke(args: string[], token?: UserToken, { captureImage =
       result = error;
       ok = false;
     }
-    let output = cliOutput(result, ok);
+    let output = cliOutput(result, ok, args);
     if (token?.accessToken) output = output.replaceAll(token.accessToken, '[REDACTED]');
     let image: ImageContent | undefined;
     let file;
@@ -83,14 +83,35 @@ export async function invoke(args: string[], token?: UserToken, { captureImage =
   } finally { clearInterval(monitor); await rm(scratch, { recursive: true, force: true }); }
 }
 
-export function cliOutput(result, ok) {
+export function cliOutput(result, ok, args: readonly string[] = []) {
   if (ok) return result.stdout;
+  if (args[0] === 'docs' && args[1] === '+media-insert' && result.stderr) {
+    const failure = docxRollbackFailure(result.stderr);
+    if (failure) return failure;
+  }
   // Official CLI failures are JSON on stderr; never discard the permission
   // error or mix human diagnostics into a successful data envelope.
   for (const candidate of [result.stderr, result.stdout]) {
     try { const value = JSON.parse(candidate); if (value.ok === false && value.error) return JSON.stringify(value); } catch { /* Do not forward unstructured stderr. */ }
   }
   throw cliError('cli_execution_failed');
+}
+
+// +media-insert can prefix its JSON error with a failed cleanup warning.
+// The warning text and free-form error details may contain private diagnostics.
+function docxRollbackFailure(stderr: string) {
+  const warning = /^warning: rollback failed for block ([A-Za-z0-9_-]{1,256}): [^\r\n]+\r?\n/.exec(stderr);
+  if (!warning) return;
+  let envelope;
+  try { envelope = JSON.parse(stderr.slice(warning[0].length)); } catch { return; }
+  if (envelope?.ok !== false || !envelope.error) return;
+  const { code, type, subtype } = envelope.error;
+  const label = (value: unknown) => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : undefined;
+  // Local errors such as network timeouts have a type but no API code.
+  if (code === undefined ? !label(type) : !Number.isSafeInteger(code)) return;
+  return JSON.stringify({ ok: false, error: {
+    blockId: warning[1], rollback: 'failed', code, type: label(type), subtype: label(subtype),
+  } });
 }
 
 export function imageMimeType(bytes) {
@@ -175,11 +196,17 @@ export async function writeSheet(account, token, args) {
   return { ok: ok && result.ok !== false, account, identity: 'user', appId: token.appId, openId: token.openId, result };
 }
 
-export function docReadArgs({ url, scope = 'outline', detail = 'with-ids', startBlockId, endBlockId, keyword }: { url: string; scope?: string; detail?: string; startBlockId?: string; endBlockId?: string; keyword?: string }) {
-  const source = new URL(url);
+export function documentUrl(url: string) {
+  const source = URL.parse(url);
+  if (!source) throw cliError('invalid_document_url');
   if (source.protocol !== 'https:' || !(source.hostname === 'feishu.cn' || source.hostname.endsWith('.feishu.cn')) || source.port || source.username || source.password || !/^\/(?:wiki|docx)\/[A-Za-z0-9]+\/?$/.test(source.pathname)) throw cliError('invalid_document_url');
+  return source.origin + source.pathname;
+}
+
+export function docReadArgs({ url, scope = 'outline', detail = 'with-ids', startBlockId, endBlockId, keyword }: { url: string; scope?: string; detail?: string; startBlockId?: string; endBlockId?: string; keyword?: string }) {
+  const doc = documentUrl(url);
   if (!['outline', 'full', 'section', 'range', 'keyword'].includes(scope) || !['simple', 'with-ids', 'full'].includes(detail)) throw cliError('invalid_document_scope');
-  const args = ['docs', '+fetch', `--doc=${source.origin}${source.pathname}`, `--scope=${scope}`, `--detail=${detail}`, '--doc-format=xml', '--as=user'];
+  const args = ['docs', '+fetch', `--doc=${doc}`, `--scope=${scope}`, `--detail=${detail}`, '--doc-format=xml', '--as=user'];
   if (startBlockId) { if (!/^[A-Za-z0-9_-]{1,128}$/.test(startBlockId)) throw cliError('invalid_block_id'); args.push(`--start-block-id=${startBlockId}`); }
   if (endBlockId) { if (!/^[A-Za-z0-9_-]{1,128}$/.test(endBlockId)) throw cliError('invalid_block_id'); args.push(`--end-block-id=${endBlockId}`); }
   if (keyword) { if (keyword.length > 256 || /[\x00-\x1f]/.test(keyword)) throw cliError('invalid_keyword'); args.push(`--keyword=${keyword}`); }

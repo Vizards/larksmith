@@ -114,7 +114,46 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 `lark_cli_write(command=["im","chats","update"], parameters={"chat-id":"oc_…","data":{"avatar":"返回的 imageKey"}})`
 → 回读群信息。上传本身不会修改群；更新前需要用户修改该群的授权。
 不要自行补 `img_` 前缀：头像和消息图片返回的 key 格式可能不同。
-`folderToken` 仅适用 Drive。Docx、邮件、Base 和通用 IM 文件上传不在新增目标范围内。
+`folderToken` 仅适用 Drive。邮件、Base 和通用 IM 文件上传尚不支持。
+
+### 在文档末尾添加附件或图片
+
+使用 `lark_files_upload`，指定 `destination=docx` 和 `doc`。目标可以是新版文档 ID、
+飞书 HTTPS `/docx/` 链接，或指向新版文档的 `/wiki/` 链接。知识库链接由 CLI 解析，
+需要对应的节点读取权限。链接的查询参数、锚点不指定插入位置。先确认目标和现有内容，
+每次只追加一个块。上传到 Drive 后粘贴链接、复用 IM 图片 key 都不能替代此操作。
+
+以下示例把内容为 `Hello` 的小文件作为附件插入。替换账号、文档和请求 ID，实际使用时
+提供相应文件的真实字节。
+
+```json
+{
+  "account": "primary",
+  "destination": "docx",
+  "doc": "https://example.feishu.cn/docx/DOCUMENTID",
+  "name": "hello.txt",
+  "data": "SGVsbG8=",
+  "requestId": "REQUEST_ID_FROM_CATALOG"
+}
+```
+
+- `mediaType=file` 为默认值，保留附件文件名。可选 `fileView=card`（默认）或 `preview`，
+  实际预览能力取决于文件类型和飞书客户端。CLI 帮助列出的 `inline` 在创建文件块时
+  被飞书拒绝，桥接不提供该选项。
+- `mediaType=image` 插入图片块，支持 PNG、JPEG、GIF、WebP。可选 `align`
+  （`left`、`center`、`right`）、`caption`、`width` 和 `height`（1–10000 像素）。
+  WebP 请同时提供宽高或都省略。IM 专用的 `imageType` 不适用于文档。
+- 成功时返回 `documentId`、`blockId` 和 `fileToken`。用 `lark_docs_read` 回读文档，
+  附件用 `lark_files_read(source=media, fileToken=…)` 核对字节和 SHA-256，图片用
+  `lark_docs_image(mediaToken=…)` 查看。
+- 文档插入由官方 `docs +media-insert` 执行。上传或绑定失败时，CLI 可能按原位置删除占位块。
+  如果协作者在此期间增删了内容，回滚可能误删其他块。失败或超时后，先核对回执并回读文档，
+  必要时通过文档历史记录核对和恢复内容。确认插入结果前，避免换新请求 ID 重试。
+- 如果上传和清理都失败，且 CLI 返回可识别的回滚警告和错误，回执的 `result.error` 会包含
+  `rollback=failed`、占位块的 `blockId` 和上游错误码 `code`。网络异常等没有错误码时可查看
+  `type`。请用块编号核对文档，确认占位块是否仍然存在。
+
+### 文件传输和重试
 
 | 方式 | 用法 |
 | --- | --- |
@@ -132,7 +171,7 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 原生附件、小型 base64 和分块上传共用校验和与回执流程。`inputRoute` 标识实际输入方式。
 
 分块上传绑定客户端、账号、requestId、文件名、目标、图片用途、大小和哈希。
-`destination` / `imageType` 在 `begin` 时指定，后续 chunk/commit/status/cancel 不再传入。
+目标参数（含文档、媒体类型和展示选项）只在 `begin` 时指定，后续 chunk/commit/status/cancel 不再传入。
 相同分片可重复提交；
 `status.stagedIndices` 包含已预留的位置，调用结果待确认时重新提交对应分片后再 commit。
 文件分片加密暂存于私有 Blob，24 小时后过期，上传完成即清理；每日任务继续清理过期数据。
@@ -140,8 +179,11 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 `commit`。暂存清单仍保留 24 小时，已完成上传可以通过清单回读结果；24 小时不延长
 首次提交的写入有效期。过期后先核对目标，再取消暂存并重新开始。
 
-暂存容量为最多 32 个上传清单、96 MiB 待完成文件。`cancel` 用于取消暂存任务；
-已创建的飞书文件通过相应删除命令管理。取消暂存不撤销已上传的 IM 图片或群头像修改；
+暂存容量为最多 32 个上传清单、96 MiB 待完成文件。`cancel` 只取消尚未派发的暂存，
+取消后释放预留容量。状态为 `committing` 时不能取消或补片，请用 `status` 查询结果。
+提交已完成时保留原回执。若提交进程中断，最长 5 分钟后可用原上传 ID 再次查询或提交，
+仍受原请求有效期和写入回执约束。遇到结果不确定时先核对目标。
+已创建的飞书文件通过相应删除命令管理。取消暂存不撤销文档插入、已上传的 IM 图片或群头像修改；
 当前官方目录没有删除 IM 图片资源的入口，不承诺此类资源随群解散一并删除。
 
 优先使用客户端原生附件，减少逐片请求。以 24 MiB 文件为例，分块方式需要 96 次 chunk
@@ -154,7 +196,7 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 | 范围 | 处理方式与原因 |
 | --- | --- |
 | Auth、config、profile、update、doctor、whoami | 服务管理账号绑定、续期和固定 CLI 版本，统一完成运行环境配置。 |
-| 图片、Drive 文件、文档附件 | 专用工具传输实际字节并返回 MCP 内容。上传目标为 Drive 文件与 IM 图片（avatar/message），它们的 CLI multipart 输入需要服务端固定临时文件。群设置继续通过通用派发，不另加建群专用工具。其他媒体位置未因此获得上传支持。 |
+| 图片、Drive 文件、文档附件 | 文件工具传输实际字节。Drive、IM 图片和 Docx 共用上传入口。`docs +media-insert` 与 `docs +media-upload` 需要本地输入，均不直接派发。文档上传在隔离目录中按校验过的文件名写入，调用 `docs +media-insert` 后清理。只支持文末追加，不能向任意已有块绑定素材。 |
 | `docs/+create`、`docs/+update` | 接收校验后的 DocxXML 子集，生成临时输入文件；支持已有 token 引用。 |
 | Slides XML、mail HTML、Base form JSON | 内联内容及已有 token 引用走通用调度；带本地附件的工作流在 CLI 环境执行。 |
 | file/path/output/upload/clipboard 参数 | 使用文件工具承接本地 I/O；混合 token/路径参数可通过支持 token 的原始 API 调用。 |
@@ -186,6 +228,6 @@ HTTPS 回调，本机回环地址也可使用 HTTP；回调不允许用户信息
 
 CLI 维护步骤见 [贡献指南](../CONTRIBUTING.md)。
 
-参考：[官方 CLI 扩展](https://github.com/larksuite/cli/tree/v1.0.98/extension)、
+参考：[官方 CLI 扩展](https://github.com/larksuite/cli/tree/v1.0.101/extension)、
 [OpenAI 文件输入](https://developers.openai.com/plugins/reference#define-file-inputs)、
 [Vercel Node 运行时](https://vercel.com/docs/functions/runtimes/node-js)。

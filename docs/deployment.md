@@ -32,7 +32,7 @@ CI 使用 `https://mcp.example.com` 作为测试地址。
 以及已开通的 user scopes。应用应支持官方 CLI 的 device authorization 和 refresh
 流程，可见范围包含所选用户。
 
-应用准备参考 [官方 CLI 入门](https://github.com/larksuite/cli/blob/v1.0.98/README.md)。
+应用准备参考 [官方 CLI 入门](https://github.com/larksuite/cli/blob/v1.0.101/README.md)。
 通过该应用的官方 `auth status` 或 `/open-apis/authen/v1/user_info` 获取用户身份。
 服务将实际登录用户与 `expectedOpenId` 核对，完成账号绑定。
 
@@ -62,6 +62,9 @@ App Secret 单独保存为 `FEISHU_<ALIAS>_APP_SECRET`，其中别名转为大�
 
 保留 `offline_access` 用于续期；按计划使用的文档、表格、消息等能力，开通相应
 应用权限并完成 user 同意。上面的示例提供文档只读权限。
+向文档追加附件和图片还需要 `docx:document:write_only`、`docs:document.media:upload`
+及目标文档编辑权限。回读素材需要 `docs:document.media:download`。使用知识库链接时
+还须能读取相应节点。参见[文档上传说明](bridge.md#在文档末尾添加附件或图片)。
 
 ## 3. 初始化实例凭据
 
