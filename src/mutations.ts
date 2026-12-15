@@ -51,10 +51,17 @@ export class Mutations {
     if (!/^[A-Za-z0-9_-]{8,128}$/.test(requestId || '')) throw failure('request_id_required_8_to_128_characters');
     return this.state.identifier(JSON.stringify([clientId, account, requestId]));
   }
-  private async update<T>(path: string, expires: number, change: (record: any) => { record: any; result: T; unchanged?: boolean }): Promise<T> {
+  private async update<T>(path: string, expires: number, change: (record: any) => { record: any; result: T; unchanged?: boolean }, beforeCreate?: () => Promise<void>): Promise<T> {
     for (let attempt = 0; attempt < this.state.retries; attempt++) {
       const current = await this.state.backend.read(path);
       const value = current ? unseal(current.body, this.state.key, path) : undefined;
+      // Validate transient inputs before reserving a new write. A replay can
+      // still use its receipt after the client has released the inputs.
+      if (!current && beforeCreate) {
+        try { await beforeCreate(); }
+        catch (error) { throw Object.assign(error instanceof Error ? error : failure('input_preparation_failed'), { writeDisposition: 'not_dispatched' }); }
+        beforeCreate = undefined;
+      }
       const next = change(value);
       if (next.unchanged) return next.result;
       if (await this.state.backend.compareExchange(path, current?.etag ?? null, seal(next.record, this.state.key, path), expires + FINISH_GRACE_MS)) return next.result;
@@ -64,7 +71,7 @@ export class Mutations {
   }
   // The transport validates public IDs with validateWriteRequest. Internal
   // consumers may use an opaque ID, but only timed IDs are accepted over MCP.
-  async run(clientId: string, account: string, requestId: string, input: unknown, work: () => Promise<any>): Promise<any> {
+  async run(clientId: string, account: string, requestId: string, input: unknown, work: () => Promise<any>, beforeCreate?: () => Promise<void>): Promise<any> {
     const key = this.key(clientId, account, requestId);
     const path = `state/v2/mutations/${key}.json`;
     const expires = timedId.test(requestId) ? validateWriteRequest(requestId, this.now()) : this.now() + WRITE_WINDOW_MS;
@@ -79,7 +86,7 @@ export class Mutations {
         throw failure(prior.phase === 'running' && this.now() - prior.started < FINISH_GRACE_MS ? 'write_in_progress_check_before_retry' : 'write_outcome_unknown_reconcile_target');
       }
       return { record: { fingerprint, attempt, phase: 'running', started: this.now(), expires }, result: null };
-    });
+    }, beforeCreate);
     if (cached) return { ...cached.result, replayed: true, requestExpiresAt: new Date(expires).toISOString() };
     let result;
     try {

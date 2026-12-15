@@ -1,14 +1,17 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, lstat, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, lstat, rm, open, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { CallToolResult, ImageContent } from '@modelcontextprotocol/server';
+import { MAX_FILES } from './cli-files.ts';
+import { MAX_UPLOAD_BYTES, type FileBytes } from './file-input.ts';
 
 export interface UserToken { appId: string; accessToken: string; openId?: string; [key: string]: unknown }
-export interface InvokeOptions { captureImage?: boolean; captureFile?: boolean; prepare?: (scratch: string) => Promise<unknown>; timeout?: number }
-export interface CliResult { ok: boolean; output: string; image?: ImageContent; file?: Buffer }
+export interface InvokeOptions { captureImage?: boolean; captureFile?: boolean; captureOutput?: boolean; prepare?: (scratch: string) => Promise<unknown>; timeout?: number }
+export interface CliResult { ok: boolean; output: string; image?: ImageContent; file?: Buffer; files?: FileBytes[] }
 
 const execute = promisify(execFile);
 const binary = fileURLToPath(new URL('../bin/lark-cli', import.meta.url));
@@ -31,17 +34,53 @@ export function userEnvironment(scratch: string, token?: UserToken) {
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const cliError = code => Object.assign(new Error(code), { code });
 
-export async function invoke(args: string[], token?: UserToken, { captureImage = false, captureFile = false, prepare, timeout = 25000 }: InvokeOptions = {}): Promise<CliResult> {
+// Never follow paths reported in stdout or collect from the invocation root.
+// Inspect while running for early abort, then validate the final open handles.
+async function collectOutputs(dir: string, finished: boolean) {
+  if (!(await lstat(dir)).isDirectory()) throw cliError('invalid_output_directory');
+  const names = (await readdir(dir)).sort();
+  if (names.length > MAX_FILES) throw cliError('file_output_exceeds_8_files');
+  const files: FileBytes[] = [];
+  let total = 0;
+  for (const name of names) {
+    const path = join(dir, name);
+    const info = await lstat(path);
+    if (!info.isFile() || info.nlink !== 1) throw cliError('invalid_file_output');
+    total += info.size;
+    if (total > MAX_UPLOAD_BYTES) throw cliError('file_exceeds_32_mib_limit');
+    if (!finished) continue;
+    if (!info.size) throw cliError('empty_file_output');
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.nlink !== 1 || stat.ino !== info.ino || stat.dev !== info.dev || stat.size !== info.size) throw cliError('invalid_file_output');
+      const bytes = await file.readFile();
+      if (bytes.length !== stat.size) throw cliError('invalid_file_output');
+      files.push({ name, bytes });
+    } finally { await file.close(); }
+  }
+  return files;
+}
+
+export async function invoke(args: string[], token?: UserToken, { captureImage = false, captureFile = false, captureOutput = false, prepare, timeout = 25000 }: InvokeOptions = {}): Promise<CliResult> {
   const scratch = await mkdtemp(join(tmpdir(), 'lark-bridge-call-'));
   const controller = new AbortController();
   let monitor;
   let tooLarge = false;
+  const out = join(scratch, 'out');
+  let captureError;
   try {
     await mkdir(join(scratch, 'config'));
+    if (captureOutput) await mkdir(out, { mode: 0o700 });
     if (prepare) await prepare(scratch);
     const fileLimit = captureImage ? MAX_IMAGE_BYTES : 32 * 1024 * 1024;
     const outputName = name => captureImage ? /^media(?:\.[A-Za-z0-9]+)?$/.test(name) : name === 'attachment.bin';
-    if (captureImage || captureFile) monitor = setInterval(async () => {
+    if (captureOutput) monitor = setInterval(async () => {
+      try { await collectOutputs(out, false); } catch (error) {
+        if (error.code !== 'ENOENT') { captureError = error; controller.abort(); }
+      }
+    }, 100);
+    else if (captureImage || captureFile) monitor = setInterval(async () => {
       try {
         for (const name of await readdir(scratch)) if (outputName(name) && (await lstat(join(scratch, name))).size > fileLimit) {
           tooLarge = true; controller.abort();
@@ -53,6 +92,7 @@ export async function invoke(args: string[], token?: UserToken, { captureImage =
     let ok = true;
     try { result = await execute(binary, args, options); }
     catch (error) {
+      if (captureError) throw captureError;
       if (tooLarge) throw cliError(captureImage ? 'image_exceeds_2_mib_limit' : 'file_exceeds_32_mib_limit');
       if (typeof error.code !== 'number') throw cliError(error.killed ? 'cli_timeout' : 'cli_execution_failed');
       result = error;
@@ -79,7 +119,11 @@ export async function invoke(args: string[], token?: UserToken, { captureImage =
       if (info.size > fileLimit) throw cliError('file_exceeds_32_mib_limit');
       file = await readFile(path);
     }
-    return { ok, output, image, file };
+    if (captureOutput || args.some(arg => arg.includes('=./input-'))) {
+      output = output.replaceAll((await realpath(scratch)) + '/', './').replaceAll(scratch + '/', './');
+    }
+    const files = ok && captureOutput ? await collectOutputs(out, true) : undefined;
+    return { ok, output, image, file, files };
   } finally { clearInterval(monitor); await rm(scratch, { recursive: true, force: true }); }
 }
 

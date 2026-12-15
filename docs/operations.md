@@ -26,8 +26,10 @@ Vercel Hobby、Upstash Redis Free 与 Blob 免费额度构成日常自托管方�
 使用相同统计周期比较增量，结合真实使用频率观察趋势。Upstash 账单以服务商计量为准；
 `stateOps` 记录应用逻辑操作，一次 Lua 调用可能包含多条 Redis 命令。
 
-优先使用原生附件传输，减少分块请求；选择适当的读取窗口与分页；定期确认过期分片
-已清理。这些做法有助于把运行保持在免费额度内。
+优先使用原生附件传输，减少分块请求。只需一次读取时可直接取回内容。需要重复使用
+文件时才选择 `staged` 或 `captureOutput`，每 256 KiB 暂存一份加密 Blob 分片。
+查看暂存信息只读取清单，窗口读取仅下载涉及的分片。把引用作为 CLI 输入时需读取
+并校验整个文件。用完释放引用，定期确认过期分片已清理。
 
 方案说明：[Vercel Hobby](https://vercel.com/docs/plans/hobby)、
 [Upstash Redis Free](https://upstash.com/pricing/redis)、

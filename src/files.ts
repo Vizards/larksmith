@@ -1,7 +1,8 @@
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
-import { invoke, readApi } from './cli.ts';
+import { invoke, readApi, imageMimeType } from './cli.ts';
+import type { FileBytes } from './file-input.ts';
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 export const MAX_FILE_BYTES = 32 * 1024 * 1024;
@@ -48,38 +49,52 @@ export function messageFileDetails(message: any, fileKey: string) {
   return { messageType: message.msg_type, ...(typeof name === 'string' && name.length <= 1024 && !/[\x00-\x1f]/.test(name) ? { fileName: name } : {}) };
 }
 
+export function fileFormat(bytes: Buffer) {
+  const utf8 = isUtf8(bytes) && !bytes.includes(0);
+  if (!utf8) {
+    try { return { mimeType: imageMimeType(bytes), utf8 }; } catch { /* Other binary formats below. */ }
+  }
+  const mimeType = bytes.subarray(0, 5).toString() === '%PDF-' ? 'application/pdf'
+    : bytes[0] === 0x1f && bytes[1] === 0x8b ? 'application/gzip'
+    : bytes.subarray(0, 4).equals(Buffer.from('504b0304', 'hex')) ? 'application/zip'
+    : utf8 ? 'text/plain' : 'application/octet-stream';
+  return { mimeType, utf8 };
+}
+
 export function fileContent(account, input: FileReadInput, bytes, details: { fileName?: string; messageType?: string } = {}) {
   const { source = 'drive', fileToken, messageId, operation = 'info', offset = 0, limit = 65536 } = input;
   fileReadArgs(input);
   if (bytes.length > MAX_FILE_BYTES) fail('file_exceeds_32_mib_limit');
   if (offset > bytes.length) fail('offset_past_end');
-  const utf8 = isUtf8(bytes) && !bytes.includes(0);
-  const mimeType = bytes.subarray(0, 5).toString() === '%PDF-' ? 'application/pdf'
-    : bytes[0] === 0x1f && bytes[1] === 0x8b ? 'application/gzip'
-    : bytes.subarray(0, 4).equals(Buffer.from('504b0304', 'hex')) ? 'application/zip'
-    : utf8 ? 'text/plain' : 'application/octet-stream';
+  const { mimeType, utf8 } = fileFormat(bytes);
   const metadata = { account, identity: 'user', source, fileToken, ...(source === 'message' ? { messageId, ...details } : {}), bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), mimeType };
-  let end = Math.min(offset + limit, bytes.length);
+  const uri = `lark-file://${account}/${source}/${source === 'message' ? `${messageId}/` : ''}${fileToken}`;
+  return fileWindow(metadata, uri, operation, offset, limit, operation === 'resource' ? bytes : bytes.subarray(offset), utf8);
+}
+
+// A text window includes one lookahead byte for the UTF-8 boundary check.
+export function fileWindow(metadata, uri: string, operation: string, offset: number, limit: number, bytes: Buffer, utf8: boolean): CallToolResult {
+  let size = Math.min(limit, metadata.bytes - offset);
   if (operation === 'text') {
     if (!utf8) fail('file_is_not_utf8_text');
     // End on a codepoint boundary; nextOffset can be passed unchanged.
-    while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
-    if (end <= offset && offset < bytes.length) fail('window_smaller_than_codepoint');
+    while (size > 0 && (bytes[size] & 0xc0) === 0x80) size--;
+    if (!size && offset < metadata.bytes) fail('window_smaller_than_codepoint');
     let value;
-    try { value = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(offset, end)); } catch { fail('offset_not_utf8_boundary'); }
-    Object.assign(metadata, { offset, nextOffset: end, truncated: end < bytes.length, text: value });
+    try { value = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)); } catch { fail('offset_not_utf8_boundary'); }
+    Object.assign(metadata, { offset, nextOffset: offset + size, truncated: offset + size < metadata.bytes, text: value });
   }
-  if (operation === 'chunk') Object.assign(metadata, { offset, nextOffset: end, truncated: end < bytes.length, encoding: 'base64', data: bytes.subarray(offset, end).toString('base64') });
+  if (operation === 'chunk') Object.assign(metadata, { offset, nextOffset: offset + size, truncated: offset + size < metadata.bytes, encoding: 'base64', data: bytes.subarray(0, size).toString('base64') });
   const content: CallToolResult['content'] = [{ type: 'text', text: JSON.stringify(metadata) }];
   if (operation === 'resource') {
     if (bytes.length > 2 * 1024 * 1024) fail('resource_exceeds_2_mib_use_chunks');
-    content.push({ type: 'resource', resource: { uri: `lark-file://${account}/${source}/${source === 'message' ? `${messageId}/` : ''}${fileToken}`, mimeType, blob: bytes.toString('base64') } });
+    content.push({ type: 'resource', resource: { uri, mimeType: metadata.mimeType, blob: bytes.toString('base64') } });
   }
   return { content };
 }
-export async function readFileContent(account, token, input: FileReadInput): Promise<CallToolResult> {
+export async function readFileContent(account, token, input: FileReadInput, stage?: (file: FileBytes) => Promise<unknown>): Promise<CallToolResult> {
   const args = fileReadArgs(input);
-  let details = {};
+  let details: { fileName?: string; messageType?: string } = {};
   if (input.source === 'message') {
     const lookup = await readApi(account, token, `/open-apis/im/v1/messages/${input.messageId}`);
     if (!lookup.ok || lookup.result?.ok !== true) return { isError: true, content: [{ type: 'text', text: JSON.stringify({
@@ -90,5 +105,9 @@ export async function readFileContent(account, token, input: FileReadInput): Pro
   }
   const result = await invoke(args, token, { captureFile: true, timeout: 120000 });
   if (!result.ok) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ account, identity: 'user', result: JSON.parse(result.output) }) }] };
+  if (stage) {
+    const receipt = await stage({ name: details.fileName || 'attachment.bin', bytes: result.file! });
+    return { content: [{ type: 'text', text: JSON.stringify(receipt) }] };
+  }
   return fileContent(account, input, result.file, details);
 }

@@ -38,7 +38,7 @@ larksmith 通过远程 MCP 提供官方飞书 CLI 能力。Agent 按任务选择
 两个快捷命令 `im +chat-create`、`im +chat-update` 都不接受 avatar；自定义群头像用下方
 IM 图片上传，再调用支持 user 的 `im chats update`。
 
-必须传本地文件的原始命令不标为可派发；可选的 `blockedParameters` 也不能使用。
+需要文件的命令以详情中的 `fileTransport` 为准。`blockedParameters` 与 `bridgeReservedFlags` 不能自行传入。
 官方 help/skill 保留上游原文，可能包含 bot 或本地工作流，不能取代桥接目录判断。
 `executable=true` 仍不证明用户已授权所有 scopes、资源可见或该操作已实测。
 
@@ -114,7 +114,55 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 `lark_cli_write(command=["im","chats","update"], parameters={"chat-id":"oc_…","data":{"avatar":"返回的 imageKey"}})`
 → 回读群信息。上传本身不会修改群；更新前需要用户修改该群的授权。
 不要自行补 `img_` 前缀：头像和消息图片返回的 key 格式可能不同。
-`folderToken` 仅适用 Drive。邮件、Base 和通用 IM 文件上传尚不支持。
+`folderToken` 仅适用 Drive。邮件附件、Base 记录附件和普通 IM 文件可使用下方通用入口。
+
+### 在 CLI 命令之间传递文件
+
+先查 `lark_cli_catalog(command=…)`。若详情包含 `fileTransport.inputs`，指定的参数可以
+使用临时 `fileRef`。本地路径、文件 URL、飞书资源 token 和剪贴板不能直接充当引用。
+引用有三种来源。
+
+1. 用 `lark_files_upload(destination="staged", …)` 暂存真实字节，支持原生文件、
+   小文件 base64 或 begin / chunk / commit。此时不会在飞书创建资源。
+2. 对已有的 Drive 文件、文档附件或聊天文件使用 `lark_files_read(operation="stage", …)`。
+   聊天文件仍须通过消息校验。可用 `name` 指定带扩展名的文件名。暂存保留读取时的
+   快照，源文件后续变更或撤回不会同步删除副本。
+3. 对有 `fileTransport.captureOutput` 的命令，在 `lark_cli_read` 顶层传入
+   `captureOutput=true`，从 `files[]` 取得引用。默认关闭，普通读取不额外暂存。
+   未生成文件时会报错。只需要导出任务信息或预演时，省略该开关。
+
+例如导出一份 PDF，取得 `files[0].fileRef` 后，按用户要求把它作为任务附件。
+
+```json
+{
+  "account": "primary",
+  "command": ["drive", "+export"],
+  "parameters": {"doc-type": "docx", "token": "DOCUMENT_ID", "file-extension": "pdf"},
+  "captureOutput": true
+}
+```
+
+```json
+{
+  "account": "primary",
+  "command": ["task", "+upload-attachment"],
+  "parameters": {"resource-id": "TASK_ID", "file": {"fileRef": "RETURNED_FILE_REF"}},
+  "requestId": "NEW_REQUEST_ID_FROM_CATALOG"
+}
+```
+
+- `single` 接受一个 `{"fileRef":"…"}`。`repeat` 还接受这样的对象数组，
+  如邮件的 `attach` 和 Base 的 `file`。`multipart` 由服务补齐表单字段，
+  例如 `im/files/create` 的 `file`，仍按上游要求提供 `data`。
+- `lark_files_upload` 也可直接传顶层字符串 `fileRef` 代替 `file` 或 `data`，
+  用于 Drive、Docx 和 IM 图片。每次独立写入都要新的请求 ID。发送、覆盖、删除等
+  操作仍须明确的用户意图和相应账号权限。
+- 取回字节用 `lark_files_read(source="staged", fileRef=…, operation="chunk")`，
+  也可选择 `info`、`text`、`resource`。通用 CLI 返回的路径仅为临时执行信息，
+  不可作为后续输入。多文件输出仅接受单层目录中的非空常规文件。
+- 同一客户端、同一账号下可以重复使用引用。单次最多 8 个文件、合计 32 MiB，
+  还受各业务接口自身限制。引用自开始暂存起有效 24 小时。提前释放用
+  `lark_files_upload(action="cancel", uploadId=文件引用)`。释放不撤销已完成的飞书操作。
 
 ### 在文档末尾添加附件或图片
 
@@ -177,7 +225,7 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 `commit`。暂存清单仍保留 24 小时，已完成上传可以通过清单回读结果；24 小时不延长
 首次提交的写入有效期。过期后先核对目标，再取消暂存并重新开始。
 
-暂存容量为最多 32 个上传清单、96 MiB 待完成文件。`cancel` 只取消尚未派发的暂存，
+暂存容量为最多 32 个清单、96 MiB 文件，包含可用的临时引用。`cancel` 可取消尚未派发的上传或释放引用，
 取消后释放预留容量。状态为 `committing` 时不能取消或补片，请用 `status` 查询结果。
 提交已完成时保留原回执。若提交进程中断，最长 5 分钟后可用原上传 ID 再次查询或提交，
 仍受原请求有效期和写入回执约束。遇到结果不确定时先核对目标。
@@ -185,7 +233,7 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 当前官方目录没有删除 IM 图片资源的入口，不承诺此类资源随群解散一并删除。
 
 优先使用客户端原生附件，减少逐片请求。以 24 MiB 文件为例，分块方式需要 96 次 chunk
-调用。读取不同字节窗口时会重新下载源文件；需要完整文件时可组装分片并核对 SHA-256。
+调用。直接读取飞书不同窗口时会重新下载源文件。暂存后只读取窗口所需分片，需要完整文件时可组装分片并核对 SHA-256。
 
 ## 特殊适配
 
@@ -197,7 +245,7 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 | 图片、Drive 文件、文档附件 | 文件工具传输实际字节。Drive、IM 图片和 Docx 共用上传入口。`docs +media-insert` 与 `docs +media-upload` 需要本地输入，均不直接派发。文档上传在隔离目录中按校验过的文件名写入，内部调用 CLI 的 `api` 和 `docs +media-upload`，调用后清理。只支持文末追加，不能向任意已有块绑定素材。 |
 | `docs/+create`、`docs/+update` | 接收校验后的 DocxXML 子集，生成临时输入文件；支持已有 token 引用。 |
 | Slides XML、mail HTML、Base form JSON | 内联内容及已有 token 引用走通用调度；带本地附件的工作流在 CLI 环境执行。 |
-| file/path/output/upload/clipboard 参数 | 使用文件工具承接本地 I/O；混合 token/路径参数可通过支持 token 的原始 API 调用。 |
+| CLI 文件参数和输出 | `fileTransport` 列出可映射的普通文件、重复附件、表单文件和可捕获输出。其余路径、剪贴板、嵌入式媒体与持久目录工作流保持受限。 |
 | apps、event、Drive 同步、`docs/+script` | 这些流程需要持久工作目录或长期执行，应在适合的 CLI 环境中运行。 |
 | 身份与风险元数据 | 调度选择具有 user 身份和明确风险等级的命令。 |
 | 表格与文档快捷工具 | 提供明确的表格范围、文档读取模式和图片输出。 |
