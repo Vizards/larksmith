@@ -127,11 +127,16 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 2. 对已有的 Drive 文件、文档附件或聊天文件使用 `lark_files_read(operation="stage", …)`。
    聊天文件仍须通过消息校验。可用 `name` 指定带扩展名的文件名。暂存保留读取时的
    快照，源文件后续变更或撤回不会同步删除副本。
+   云盘文件需要转发或按格式导入时，使用 `source=drive`、`operation=stage`、
+   `fileToken` 和带真实后缀的 `name`（例如 `预算.xlsx`）。直接捕获 `drive +download`
+   会得到名为 `result` 的文件，转发时 CLI 可能将它识别为普通二进制附件。
 3. 对有 `fileTransport.captureOutput` 的命令，在 `lark_cli_read` 顶层传入
    `captureOutput=true`，从 `files[]` 取得引用。默认关闭，普通读取不额外暂存。
    启用捕获但未生成文件时会报错。批量下载妙记时，按每条成功记录的
    `saved_path.fileRef` 取对应文件，保留失败项。无法确认对应关系时停止，不按序号匹配。
    `minutes +detail` 仅支持普通详情查询，暂不支持转写文件。
+   `note +transcript` 默认保留 `.md` 后缀，可直接复用为 Markdown 输入。
+   `transcript-format=plain_text` 使用 `.txt`。
 
 关闭捕获只表示不保留文件。`sheets +workbook-export` 此时只返回任务信息，
 `drive +export` 和 `drive +export-download` 仍会下载。目录用 `downloadsByDefault`

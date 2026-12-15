@@ -307,7 +307,7 @@ export function makeApp(config) {
         const commandSchema = { account: accountSchema, command: z.array(z.string().max(128)).min(2).max(5), parameters: z.record(z.string(), z.unknown()).default({}) };
         server.registerTool('lark_cli_read', {
           title: 'Execute an enabled read-only official Lark CLI command',
-          description: 'Use lark_cli_catalog first for exact parameters. Dispatches user-capable commands classified read-only by the official CLI, including read-only POST shortcuts. For fileTransport.captureOutput commands set captureOutput=true outside parameters to return files[].fileRef. Read with lark_files_read(source=staged, fileRef) or reuse as input. One selected user account, no arbitrary shell or flags. Preserve pagination and upstream errors.',
+          description: 'Use lark_cli_catalog first for exact parameters. Dispatches user-capable commands classified read-only by the official CLI, including read-only POST shortcuts. For fileTransport.captureOutput commands set captureOutput=true outside parameters to return files[].fileRef. Read with lark_files_read(source=staged, fileRef) or reuse as input. For drive/+download the captured name is "result". To forward a named file, use lark_files_read(source=drive, operation=stage, fileToken, name) with the original extension instead. One selected user account, no arbitrary shell or flags. Preserve pagination and upstream errors.',
           inputSchema: z.object({ ...commandSchema, captureOutput: z.boolean().default(false) }), annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         }, runCommand('read'));
         server.registerTool('lark_cli_write', {

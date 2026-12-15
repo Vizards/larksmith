@@ -49,13 +49,15 @@ export function fileTransfer(issuer: string, master: string, uploads: Uploads,
     const { clientId, grantId } = auth;
     const direct = input.destination !== 'staged' && bytes <= PART_BYTES;
     const ticket: Ticket = { grantId, clientId, account, requestId, bytes, sha256, exp };
+    // The write receipt can be durable even if the final manifest update failed.
+    // Check it before opening a manifest or issuing a replacement ticket.
+    const { target, receipt, openManifest } = await uploads.reserve(clientId, account, input);
+    if (receipt) return { ...receipt, replayed: true };
     let staged;
     if (direct) {
-      const { target, receipt } = await uploads.reserve(clientId, account, input);
-      if (receipt) return { ...receipt, replayed: true };
       ticket.target = target;
     } else {
-      staged = await uploads.begin(clientId, account, input);
+      staged = await openManifest();
       if (staged.result) return { ...staged.result, replayed: true };
       ticket.uploadId = staged.uploadId;
     }

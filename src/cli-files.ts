@@ -56,9 +56,12 @@ export function fileTransport(id: string) {
   const flags = inputs.get(id);
   const capture = outputs.has(id);
   if (!flags && !capture) return {};
+  const reuse = id === 'drive/+download'
+    ? 'The captured name is "result". For forwarding or format-sensitive reuse, use lark_files_read(source=drive, operation=stage, fileToken=..., name=...) instead. Supply the known filename with extension.'
+    : 'Reuse the reference as input where supported.';
   return { fileTransport: {
     ...(flags ? { inputs: flags, usage: 'Use lark_files_upload(destination=staged) first. Pass {fileRef} as the flag value, or an array of these objects for repeat flags. Multipart fields are added by the bridge. No paths.' } : {}),
-    ...(capture ? { captureOutput: 'Set captureOutput=true on lark_cli_read outside parameters. Read files[].fileRef via lark_files_read(source=staged) or reuse as input. Omit output paths and names.' } : {}),
+    ...(capture ? { captureOutput: 'Set captureOutput=true on lark_cli_read outside parameters. Read files[].fileRef via lark_files_read(source=staged). Omit output paths and names. ' + reuse } : {}),
     ...(automatic.has(id) ? { downloadsByDefault: 'CLI downloads even without capture. Omit captureOutput to discard files after validation.' } : {}),
     maxFiles: MAX_FILES, maxTotalBytes: MAX_UPLOAD_BYTES, ttlHours: 24,
   } };
@@ -106,6 +109,7 @@ export function captureArguments(id: string, flags: Record<string, unknown>) {
     // For export-download, leave the server filename and extension to the CLI.
     args.push('--file-name=export.' + (ext === 'markdown' ? 'md' : ext));
   } else if (id === 'sheets/+workbook-export') args[0] += '.' + (flags['file-extension'] || 'xlsx');
+  else if (id === 'note/+transcript') args[0] += flags['transcript-format'] === 'plain_text' ? '.txt' : '.md';
   else if (id === 'whiteboard/+export') {
     const format = flags['output-type'];
     args[0] += format === 'preview' ? '' : format === 'svg' ? '.svg' : '.json';

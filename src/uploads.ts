@@ -114,11 +114,13 @@ export class Uploads {
     if (target.destination === 'im_image' && bytes > MAX_IM_IMAGE_BYTES) throw failure('im_image_exceeds_10_mb_limit');
     if (!/^[a-f0-9]{64}$/.test(sha256 || '')) throw failure('upload_sha256_required');
     const receipt = await this.mutations.reserve(clientId, account, requestId, uploadIntent(target, bytes, sha256));
-    return { target, receipt };
+    return { target, receipt, openManifest: () => this.openManifest(clientId, account, requestId, target, bytes, sha256) };
   }
   async begin(clientId, account, input) {
-    const { requestId, bytes, sha256 } = input;
-    const { target } = await this.reserve(clientId, account, input);
+    const reservation = await this.reserve(clientId, account, input);
+    return reservation.openManifest();
+  }
+  private async openManifest(clientId, account, requestId, target: UploadTarget, bytes: number, sha256: string) {
     const id = this.id(clientId, account, requestId);
     const fingerprint = digest(JSON.stringify({ target, bytes, sha256 }));
     const record = await this.state.update(doc => {
