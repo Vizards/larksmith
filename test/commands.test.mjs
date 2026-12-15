@@ -5,7 +5,7 @@ import { validateDocumentXml } from '../dist/src/document-input.js';
 import { parseHelp } from '../dist/src/cli-metadata.js';
 
 test('generated catalog discovers hundreds of upstream commands without handwritten per-command schemas', () => {
-  assert.equal(catalog().totalCatalog, 784);
+  assert.equal(catalog().totalCatalog, 799);
   const search = catalog({ command: ['drive', '+search'] });
   assert.equal(search.risk, 'read'); assert.ok(search.flags['query']);
   assert.equal(catalog({ command: ['drive', 'files', 'list'] }).schema.type, 'object');
@@ -29,8 +29,8 @@ test('annotated high-risk commands are discoverable with confirmation and identi
   const annotated = catalog({ limit: 1000, includeUnavailable: true }).commands
     .map(({ command }) => catalog({ command, includeUnavailable: true }))
     .filter(entry => entry.help.includes('Risk: high-risk-write ('));
-  assert.equal(annotated.length, 39);
-  assert.equal(annotated.filter(entry => entry.executable).length, 35);
+  assert.equal(annotated.length, 40);
+  assert.equal(annotated.filter(entry => entry.executable).length, 36);
   for (const entry of annotated) {
     assert.equal(entry.risk, 'high-risk-write', entry.id);
     if (!entry.executable) {

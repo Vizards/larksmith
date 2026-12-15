@@ -220,6 +220,6 @@ HTTPS 回调，本机回环地址也可使用 HTTP；回调不允许用户信息
 
 CLI 维护步骤见 [贡献指南](../CONTRIBUTING.md)。
 
-参考：[官方 CLI 扩展](https://github.com/larksuite/cli/tree/v1.0.98/extension)、
+参考：[官方 CLI 扩展](https://github.com/larksuite/cli/tree/v1.0.101/extension)、
 [OpenAI 文件输入](https://developers.openai.com/plugins/reference#define-file-inputs)、
 [Vercel Node 运行时](https://vercel.com/docs/functions/runtimes/node-js)。
