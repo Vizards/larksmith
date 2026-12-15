@@ -17,11 +17,13 @@ const reservedFlags = (entry: CommandMetadata) => new Set([...reserved, ...(entr
 // These are routing hints, not replacements for upstream schemas or business
 // implementations. Keep alternatives explicit: a similarly named command may
 // accept different fields or require a different identity.
+const docxMediaRoute = {
+  instruction: 'Append actual bytes to an existing Docx with lark_files_upload(destination=docx, doc, mediaType=file|image). Use a document ID or Feishu /docx/ or /wiki/ URL. For fileView choose card or preview; inline is unavailable. A local path, clipboard, Drive token or IM image_key cannot supply the bytes. Binding media to an arbitrary existing block is unsupported.',
+  alternatives: [{ tool: 'lark_files_upload', parameters: { destination: 'docx' }, scope: 'Append a new file attachment (default) or embedded image at the end of a Docx only' }],
+};
 const routes: Record<string, { instruction: string; alternatives?: unknown[] }> = {
-  'docs/+media-insert': {
-    instruction: 'Append actual bytes to an existing Docx with lark_files_upload(destination=docx, doc, mediaType=file|image). Use a document ID or Feishu /docx/ or /wiki/ URL. For fileView choose card or preview; inline is unavailable. A local path, clipboard, Drive token or IM image_key cannot supply the bytes.',
-    alternatives: [{ tool: 'lark_files_upload', parameters: { destination: 'docx' }, scope: 'Append a file attachment (default) or embedded image to the end of the document' }],
-  },
+  'docs/+media-insert': docxMediaRoute,
+  'docs/+media-upload': docxMediaRoute,
   'im/chats/create': {
     instruction: 'This raw command is bot-only in the pinned CLI metadata. To create a group as the configured user, discover im/+chat-create. Its flags differ and do not include avatar; do not switch to bot.',
     alternatives: [{ tool: 'lark_cli_catalog', command: ['im', '+chat-create'], scope: 'User group creation with the shortcut flags, not the raw JSON body' }],
@@ -69,8 +71,8 @@ export const exceptions = [
 ];
 
 export function unavailable(entry: CommandMetadata): string | null {
-  // The shortcut requires one of two local inputs; neither is marked required individually.
-  if (entry.id === 'docs/+media-insert') return 'required_file_input_needs_specialized_transport';
+  // Neither shortcut has a raw schema describing its mandatory local input.
+  if (entry.id === 'docs/+media-insert' || entry.id === 'docs/+media-upload') return 'required_file_input_needs_specialized_transport';
   if (entry.id === 'im/+messages-resources-download') return 'message_resources_require_file_or_image_tool';
   if (/^(?:apps|event)\//.test(entry.id) || /^(?:drive\/\+(?:pull|push|sync|status)|docs\/\+script)$/.test(entry.id)) return 'requires_local_or_persistent_runtime';
   if (!entry.risk) return 'upstream_risk_unannotated';

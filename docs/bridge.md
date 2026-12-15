@@ -145,8 +145,11 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
   WebP 请同时提供宽高或都省略。IM 专用的 `imageType` 不适用于文档。
 - 成功时返回 `documentId`、`blockId` 和 `fileToken`。用 `lark_docs_read` 回读文档，
   附件用 `lark_files_read(source=media, fileToken=…)` 核对字节和 SHA-256，图片用
-  `lark_docs_image(mediaToken=…)` 查看。超时或绑定失败时先检查原文档和回执，
-  确认是否已有附件或空块，避免换新 ID 重复追加。
+  `lark_docs_image(mediaToken=…)` 查看。
+- 桥接使用 CLI 分步在文末创建占位块、上传素材和按块 ID 绑定。上传或绑定失败时保留
+  占位块，避免协作者编辑后按旧位置删除正文。检查回执中的 `stage`、文档和已取得的
+  块 ID，再回读文档。文件外层的 `blockId` 和内部的 `mediaBlockId` 可能不同。
+  请求超时后也需确认是否已有附件或空块，不能直接换新 ID 重复追加或按旧位置删除。
 
 ### 文件传输和重试
 
@@ -174,7 +177,10 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 `commit`。暂存清单仍保留 24 小时，已完成上传可以通过清单回读结果；24 小时不延长
 首次提交的写入有效期。过期后先核对目标，再取消暂存并重新开始。
 
-暂存容量为最多 32 个上传清单、96 MiB 待完成文件。`cancel` 用于取消暂存任务；
+暂存容量为最多 32 个上传清单、96 MiB 待完成文件。`cancel` 只取消尚未派发的暂存，
+取消后释放预留容量。状态为 `committing` 时不能取消或补片，请用 `status` 查询结果。
+提交已完成时保留原回执。若提交进程中断，最长 5 分钟后可用原上传 ID 再次查询或提交，
+仍受原请求有效期和写入回执约束。遇到结果不确定时先核对目标。
 已创建的飞书文件通过相应删除命令管理。取消暂存不撤销文档插入、已上传的 IM 图片或群头像修改；
 当前官方目录没有删除 IM 图片资源的入口，不承诺此类资源随群解散一并删除。
 
@@ -188,7 +194,7 @@ IM 图片上传复用官方 `im images create`、同一 user 身份、回执与�
 | 范围 | 处理方式与原因 |
 | --- | --- |
 | Auth、config、profile、update、doctor、whoami | 服务管理账号绑定、续期和固定 CLI 版本，统一完成运行环境配置。 |
-| 图片、Drive 文件、文档附件 | 文件工具传输实际字节。Drive、IM 图片和 Docx 共用上传入口。官方 `docs +media-insert` 需要本地文件或剪贴板，桥接在隔离目录中按校验过的文件名写入，调用 CLI 后清理。群设置继续通过通用派发。 |
+| 图片、Drive 文件、文档附件 | 文件工具传输实际字节。Drive、IM 图片和 Docx 共用上传入口。`docs +media-insert` 与 `docs +media-upload` 需要本地输入，均不直接派发。文档上传在隔离目录中按校验过的文件名写入，内部调用 CLI 的 `api` 和 `docs +media-upload`，调用后清理。只支持文末追加，不能向任意已有块绑定素材。 |
 | `docs/+create`、`docs/+update` | 接收校验后的 DocxXML 子集，生成临时输入文件；支持已有 token 引用。 |
 | Slides XML、mail HTML、Base form JSON | 内联内容及已有 token 引用走通用调度；带本地附件的工作流在 CLI 环境执行。 |
 | file/path/output/upload/clipboard 参数 | 使用文件工具承接本地 I/O；混合 token/路径参数可通过支持 token 的原始 API 调用。 |

@@ -1,14 +1,16 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { StateDocument, deriveKey, seal, unseal, type StorageBackend } from './state.ts';
 import type { Mutations } from './mutations.ts';
 import { invoke, imageMimeType } from './cli.ts';
 import { digest, failure } from './mutations.ts';
 import { CHUNK_BYTES, MAX_UPLOAD_BYTES, decodeChunk, downloadInput } from './file-input.ts';
-import { docxReceipt, docxTarget, docxUploadPlan, hasDocxFields, type DocxInput } from './docx-upload.ts';
+import { docxTarget, hasDocxFields, insertDocxMedia, validateDocxMedia, type DocxInput } from './docx-upload.ts';
 
 const tokenPattern = /^[A-Za-z0-9_-]{1,256}$/;
 export const MAX_IM_IMAGE_BYTES = 10_000_000;
+// A crashed invocation cannot outlive the 300-second Vercel function limit.
+const INVOCATION_MS = 300_000;
 export interface UploadTargetInput extends DocxInput { name?: string; folderToken?: string; destination?: 'drive' | 'im_image' | 'docx'; imageType?: 'avatar' | 'message' }
 export function uploadTarget(input: UploadTargetInput) {
   const { name, folderToken, destination = 'drive', imageType } = input;
@@ -33,7 +35,10 @@ export function uploadTarget(input: UploadTargetInput) {
 type UploadTarget = ReturnType<typeof uploadTarget>;
 
 function uploadPlan(target: UploadTarget, bytes: Buffer) {
-  if (target.destination === 'docx') return docxUploadPlan(target, bytes);
+  if (target.destination === 'docx') {
+    validateDocxMedia(target, bytes);
+    return { operation: 'docx_media_insert' as const, docx: target };
+  }
   if (target.destination === 'im_image') {
     if (bytes.length > MAX_IM_IMAGE_BYTES) throw failure('im_image_exceeds_10_mb_limit');
     const mime = imageMimeType(bytes);
@@ -69,7 +74,7 @@ export class Uploads {
   record(doc, id, clientId, account) {
     const value = doc.records[id];
     if (!value || value.owner !== this.owner(clientId, account)) throw failure('upload_not_found_for_this_client_and_account');
-    if (value.expires <= this.now()) throw failure('upload_expired_start_new_request');
+    if (value.cancelled || value.expires <= this.now()) throw failure('upload_expired_start_new_request');
     return value;
   }
   public(id, record) {
@@ -77,7 +82,8 @@ export class Uploads {
       destination: record.target.destination || 'drive', ...(record.target.imageType ? { imageType: record.target.imageType } : {}),
       ...(record.target.destination === 'docx' ? record.target : {}),
       chunkBytes: CHUNK_BYTES, chunks: Math.ceil(record.bytes / CHUNK_BYTES), stagedIndices: Object.keys(record.parts).map(Number),
-      expiresAt: new Date(record.expires).toISOString(), phase: record.result ? 'done' : 'staging', ...(record.result ? { result: record.result } : {}) };
+      expiresAt: new Date(record.expires).toISOString(), phase: record.result ? 'done' : record.committingUntil > this.now() ? 'committing' : 'staging',
+      ...(record.result ? { result: record.result } : {}) };
   }
   async begin(clientId, account, input) {
     const { requestId, bytes, sha256 } = input;
@@ -94,7 +100,7 @@ export class Uploads {
         if (prior.fingerprint !== fingerprint) throw failure('request_id_reused_with_different_input');
         return prior;
       }
-      const entries = Object.values(doc.records);
+      const entries = Object.values(doc.records).filter(entry => !entry.cancelled);
       if (entries.length >= 32 || entries.filter(v => !v.result).reduce((sum, v) => sum + v.bytes, 0) + bytes > 96 * 1024 * 1024) throw failure('temporary_upload_capacity_reached_cancel_or_wait_for_cleanup');
       const value = { owner: this.owner(clientId, account), account, requestId, target, bytes, sha256, fingerprint, parts: {}, expires: this.now() + 86400_000 };
       doc.records[id] = value;
@@ -110,6 +116,7 @@ export class Uploads {
     await this.state.update(doc => {
       const entry = this.record(doc, uploadId, clientId, account);
       if (entry.result) throw failure('upload_already_committed');
+      if (entry.committingUntil > this.now()) throw failure('upload_commit_in_progress_check_status');
       if (!Number.isInteger(index) || index < 0 || index >= Math.ceil(entry.bytes / CHUNK_BYTES) || bytes.length !== Math.min(CHUNK_BYTES, entry.bytes - index * CHUNK_BYTES)) throw failure('chunk_index_or_size_mismatch');
       if (entry.parts[index] && entry.parts[index] !== hash) throw failure('chunk_already_reserved_with_different_content');
       entry.parts[index] = hash;
@@ -144,20 +151,20 @@ export class Uploads {
   }
   async upload(clientId, account, requestId, target: UploadTarget, bytes: Buffer, getToken) {
     const sha256 = digest(bytes);
-    const { operation, filename, args } = uploadPlan(target, bytes);
+    const plan = uploadPlan(target, bytes);
     // Obtain/refresh credentials before reserving the irreversible write.
     const token = await getToken();
-    return this.mutations.run(clientId, account, requestId, { operation, target, bytes: bytes.length, sha256 }, async () => {
-      const result = await this.run(args, token, { timeout: 120_000, prepare: async scratch => {
-        if (target.destination === 'docx') await mkdir(join(scratch, 'media'), { mode: 0o700 });
-        await writeFile(join(scratch, filename), bytes, { mode: 0o600, flag: 'wx' });
+    return this.mutations.run(clientId, account, requestId, { operation: plan.operation, target, bytes: bytes.length, sha256 }, async () => {
+      if (plan.docx) return { account, identity: 'user', bytes: bytes.length, sha256, ...plan.docx,
+        ...await insertDocxMedia(plan.docx, bytes, token, this.run) };
+      const result = await this.run(plan.args, token, { timeout: 120_000, prepare: async scratch => {
+        await writeFile(join(scratch, plan.filename), bytes, { mode: 0o600, flag: 'wx' });
       } });
       const output = JSON.parse(result.output);
       const ok = result.ok && output.ok !== false;
       const receipt = { ok, account, identity: 'user', name: target.name, bytes: bytes.length, sha256, result: output,
         destination: target.destination || 'drive',
         ...(!ok ? { instruction: 'Do not assume the upload was rolled back. Inspect the destination before using a new requestId.' } : {}) };
-      if (target.destination === 'docx') return { ...receipt, ...target, ...(ok ? docxReceipt(target, output.data) : {}) };
       if (target.destination !== 'im_image') return receipt;
       const imageKey = ok ? output.data?.image_key : undefined;
       if (ok && (typeof imageKey !== 'string' || !tokenPattern.test(imageKey))) throw failure('image_upload_result_missing_key_reconcile_before_retry');
@@ -167,9 +174,33 @@ export class Uploads {
   async commit(clientId, account, uploadId, getToken) {
     const entry = this.record(await this.state.read(), uploadId, clientId, account);
     if (entry.result) return { ...entry.result, replayed: true };
+    if (entry.committingUntil > this.now()) throw failure('upload_commit_in_progress_check_status');
     const bytes = await this.assemble(uploadId, entry);
-    const result = await this.upload(clientId, account, entry.requestId, entry.target, bytes, getToken);
-    await this.state.update(doc => { this.record(doc, uploadId, clientId, account).result = result; });
+    // Commit and cancel compete on the same CAS. Do not reserve a commit for
+    // incomplete uploads, or hold a transaction open across the upstream call.
+    const claim = await this.state.update(doc => {
+      const current = this.record(doc, uploadId, clientId, account);
+      if (current.result) return { result: current.result };
+      if (current.committingUntil > this.now()) throw failure('upload_commit_in_progress_check_status');
+      current.committingUntil = this.now() + INVOCATION_MS;
+      return { until: current.committingUntil };
+    });
+    if (claim.result) return { ...claim.result, replayed: true };
+    let result;
+    try {
+      result = await this.upload(clientId, account, entry.requestId, entry.target, bytes, getToken);
+    } catch (error) {
+      await this.state.update(doc => {
+        const current = doc.records[uploadId];
+        if (current?.committingUntil === claim.until) delete current.committingUntil;
+      }).catch(() => {}); // The lease also expires after an interrupted invocation.
+      throw error;
+    }
+    await this.state.update(doc => {
+      const current = this.record(doc, uploadId, clientId, account);
+      current.result = result;
+      delete current.committingUntil;
+    });
     await this.removeParts(uploadId, entry).catch(() => {}); // Cron retries cleanup if interrupted.
     return { ...result, inputRoute: 'chunked' };
   }
@@ -188,8 +219,16 @@ export class Uploads {
     if (paths.length) await this.remove(paths);
   }
   async cancel(clientId, account, id) {
-    const entry = this.record(await this.state.read(), id, clientId, account);
-    await this.state.update(doc => { this.record(doc, id, clientId, account).expires = this.now() - 1; });
+    const entry = await this.state.update(doc => {
+      const current = this.record(doc, id, clientId, account);
+      if (current.result) throw failure('upload_already_committed_check_status');
+      if (current.committingUntil > this.now()) throw failure('upload_commit_in_progress_check_status');
+      // Release both limits immediately. Keep just the reserved indices for cron
+      // in case an in-flight Blob put lands after remove, or removal itself fails.
+      const parts = Object.fromEntries(Object.keys(current.parts).map(index => [index, true]));
+      doc.records[id] = { owner: current.owner, cancelled: true, parts, expires: this.now() + INVOCATION_MS };
+      return current;
+    });
     await this.removeParts(id, entry);
     return { uploadId: id, cancelled: true, instruction: 'Staging cancelled. This does not undo a Drive upload, document insertion, IM image upload or group update.' };
   }
